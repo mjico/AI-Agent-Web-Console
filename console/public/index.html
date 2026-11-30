@@ -240,7 +240,9 @@
     .queue button { background: transparent; color: var(--ink); border: 1px solid var(--line); padding: 2px 8px; }
     .new-chat { display: grid; gap: 6px; margin: 0 0 12px; }
     .new-chat .path-row { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
-    .new-chat input {
+    .new-chat .provider-row { display: grid; grid-template-columns: auto 1fr; gap: 6px; align-items: center; }
+    .new-chat .provider-row label { margin: 0; }
+    .new-chat input, .new-chat select {
       width: 100%; min-width: 0; font: inherit; color: var(--ink);
       border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: #fff;
     }
@@ -305,6 +307,13 @@
       <p id="sync" class="note"></p>
       <label>新开会话</label>
       <div class="new-chat">
+        <div class="provider-row">
+          <label for="new-provider">服务</label>
+          <select id="new-provider" title="新建会话使用的 AI 服务">
+            <option value="cursor">Cursor</option>
+            <option value="qwen-code">Qwen Code</option>
+          </select>
+        </div>
         <div class="path-row">
           <input id="new-cwd" type="text" placeholder="工作目录，例如 D:\AI_Proj\hello_world" autocomplete="off" spellcheck="false">
           <button type="button" id="pick-cwd">浏览</button>
@@ -319,7 +328,7 @@
         </div>
         <p id="create-note" class="note hint"></p>
       </div>
-      <label class="with-hint">附着过的会话<span class="hint-icon" tabindex="0" data-tip="同目录会折叠。移除只是离开网页列表，Cursor 对话还在，以后还能再附着。">?</span></label>
+      <label class="with-hint">附着过的会话<span class="hint-icon" tabindex="0" data-tip="同目录会折叠。移除只是离开网页列表，本地对话记录仍保留，以后还能再附着。">?</span></label>
       <ul id="sessions" class="sessions"></ul>
     </aside>
     <section class="chat">
@@ -334,6 +343,11 @@
       <ul id="queue" class="queue" hidden></ul>
       <form id="composer" class="composer">
         <div class="model-row">
+          <label for="provider">服务</label>
+          <select id="provider" title="切换 AI 服务供应商">
+            <option value="cursor">Cursor</option>
+            <option value="qwen-code">Qwen Code</option>
+          </select>
           <label for="model">模型</label>
           <select id="model">
             <option value="">默认</option>
@@ -345,17 +359,19 @@
             <option value="plan">Plan</option>
             <option value="ask">Ask</option>
           </select>
-          <button type="button" id="toggle-proxy" class="ghost" title="设置 Cursor CLI 访问外网的 HTTP 代理">代理：直连</button>
+          <button type="button" id="toggle-proxy" class="ghost" title="设置 CLI 访问外网的 HTTP/HTTPS 代理">代理：直连</button>
           <span id="proxy-box" class="proxy-box" hidden>
             <input id="proxy-url" type="text" placeholder="http://127.0.0.1:9910（留空为直连）" autocomplete="off" spellcheck="false">
             <button type="button" id="save-proxy" class="ghost">保存</button>
             <span id="proxy-note" class="proxy-note"></span>
           </span>
-          <button type="button" id="toggle-apikey" class="ghost" title="配置或修改 Cursor API Key（先验证再替换，不回显明文）">API Key：默认</button>
+          <button type="button" id="toggle-apikey" class="ghost" title="配置或修改 API Key（先验证再替换，不回显明文）">API Key：默认</button>
           <span id="apikey-box" class="proxy-box" hidden>
+            <input id="qwen-baseurl" type="text" placeholder="Base URL（默认百炼 Token Plan，直连不走代理）" style="width: 265px;" autocomplete="off" spellcheck="false" hidden>
+            <input id="qwen-model" type="text" placeholder="默认模型，如 auto / qwen4-max" style="width: 165px;" autocomplete="off" spellcheck="false" hidden>
             <input id="apikey-input" type="password" placeholder="输入新 API Key（不回显）" autocomplete="new-password" spellcheck="false">
             <button type="button" id="save-apikey" class="ghost">验证并保存</button>
-            <button type="button" id="clear-apikey" class="ghost" hidden title="清除自定义 Key，改回本机默认登录">恢复默认</button>
+            <button type="button" id="clear-apikey" class="ghost" hidden title="清除自定义 Key，改回本机默认配置">恢复默认</button>
             <span id="apikey-note" class="proxy-note"></span>
           </span>
           <span class="zoom-box" role="group" aria-label="对话框字体大小">
@@ -401,11 +417,22 @@
     }
     const state = {
       chatId: params.get("chat") || "",
+      provider: "cursor",
+      chatProvider: "cursor",
+      manualProvider: "",
+      hasHistory: false,
       cwd: "",
       modelId: "",
       mode: "",
       proxy: "",
       hasApiKey: false,
+      qwen: {
+        installed: false,
+        hasApiKey: false,
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        defaultModel: "qwen3-coder-plus",
+      },
+      modelsProvider: "",
       promptRestoreKey: "",
       running: false,
       steps: [],
@@ -523,14 +550,19 @@
     const fieldLabels = {
       path: "文件",
       file_path: "文件",
+      absolute_path: "文件",
+      dir_path: "目录",
+      directory: "工作目录",
       target_directory: "目录",
       command: "命令",
       description: "说明",
       pattern: "条件",
+      query: "条件",
       glob_pattern: "匹配",
       old_string: "原来的内容",
       new_string: "改成",
       contents: "写入内容",
+      content: "写入内容",
       namespace: "来源",
       toolName: "名称",
       arguments: "参数",
@@ -705,20 +737,20 @@
     function fillLaunch(section, step, input) {
       if (step.kind === "edit" && input) {
         addField(section, "动作", step.name || "修改");
-        addField(section, "文件", input.path || input.file_path);
-        addInputFields(section, input, new Set(["old_string", "new_string", "contents", "path", "file_path", "name"]));
+        addField(section, "文件", input.path || input.file_path || input.absolute_path);
+        addInputFields(section, input, new Set(["old_string", "new_string", "contents", "content", "path", "file_path", "absolute_path", "name"]));
         return;
       }
       if (step.kind === "shell" && input) {
         addField(section, "说明", input.description || step.title);
         addField(section, "命令", input.command);
-        addField(section, "工作目录", input.working_directory || input.workingDirectory || step.stat);
-        addInputFields(section, input, new Set(["description", "command", "working_directory", "workingDirectory", "name"]));
+        addField(section, "工作目录", input.working_directory || input.workingDirectory || input.dir_path || input.directory || step.stat);
+        addInputFields(section, input, new Set(["description", "command", "working_directory", "workingDirectory", "dir_path", "directory", "name"]));
         return;
       }
       if (step.kind === "read" && input) {
-        addField(section, "文件", input.path || input.file_path || step.title);
-        addInputFields(section, input, new Set(["path", "file_path", "name"]));
+        addField(section, "文件", input.path || input.file_path || input.absolute_path || step.title);
+        addInputFields(section, input, new Set(["path", "file_path", "absolute_path", "name"]));
         return;
       }
       if (step.kind === "search" && input) {
@@ -753,7 +785,7 @@
       if (step.durationMs != null) addField(section, "耗时", formatDuration(step.durationMs));
       if (step.kind === "edit" && input) {
         const before = input.old_string || "";
-        const after = input.new_string || input.contents || "";
+        const after = input.new_string || input.contents || input.content || "";
         if (before || after) addDiff(section, before, after);
         else if (step.detail) addField(section, "改动摘要", step.detail);
         return;
@@ -1075,12 +1107,17 @@
       }
     }
 
+    function providerName(provider) {
+      return provider === "qwen-code" ? "Qwen Code" : "Cursor";
+    }
+
     function absorbAssistant(text, fresh) {
       const bubble = lastAnswerBubble();
       const target = bubble ? bubble.querySelector(".reply") : null;
       const raw = target ? target.dataset.raw || "" : "";
+      const speaker = providerName(state.chatProvider);
       if (!target || fresh) {
-        addBubble("Cursor", text, "answer");
+        addBubble(speaker, text, "answer");
       } else if (text.startsWith(raw)) {
         target.dataset.raw = text;
         paintMessage(target);
@@ -1098,7 +1135,7 @@
         addTurnMarker(text);
         setPrompt(text);
       }
-      const reply = who === "Cursor";
+      const reply = kind !== "user" && kind !== "fail" && who !== "你" && who !== "失败";
       const bubble = document.createElement("article");
       bubble.className = "bubble" + (kind ? " " + kind : "");
       const name = document.createElement("span");
@@ -1120,7 +1157,9 @@
       state.cwd = data.cwd || state.cwd;
       state.name = data.name || state.name || "";
       state.preview = data.preview || state.preview || "";
-      meta.textContent = (data.cwd || "未设置工作目录") + " · " + sessionLabel(data) + (data.model ? " · " + data.model : "");
+      state.chatProvider = data.provider === "qwen-code" ? "qwen-code" : "cursor";
+      if (!state.manualProvider) applyProviderUI(state.chatProvider);
+      meta.textContent = "[" + providerName(state.chatProvider) + "] " + (data.cwd || "未设置工作目录") + " · " + sessionLabel(data) + (data.model ? " · " + data.model : "");
       state.remoteRunning = Boolean(data.running);
       const statusText = data.status === "running" || data.running ? "处理中" : data.status === "failed" ? "失败" : "空闲";
       setStatus(statusText, data.status === "failed" ? "fail" : data.status === "running" || data.running ? "run" : "ok");
@@ -1131,7 +1170,9 @@
       syncLine.textContent = data.terminalSync === "missing" ? "终端进度尚未同步" : (data.note || "");
       renderUsage(data.usage);
       const entries = data.entries && data.entries.length ? data.entries : (data.messages || []).map((message) => ({ type: message.role, text: message.text }));
+      state.hasHistory = entries.some((entry) => entry.type === "user" || entry.type === "assistant" || entry.type === "tool");
       const viewKey = [
+        state.chatProvider,
         data.status,
         data.tool || "",
         data.omitted || 0,
@@ -1155,6 +1196,7 @@
         thread.append(older);
       }
       let lastQuestion = "";
+      const speaker = providerName(state.chatProvider);
       for (let index = 0; index < entries.length; index += 1) {
         const entry = entries[index];
         if (entry.type === "tool" || entry.type === "step") addActivity(entry);
@@ -1171,7 +1213,7 @@
             item.type === "assistant" || item.type === "tool" || item.type === "step" || item.type === "user"
           ));
           addBubble(
-            failed ? "失败" : isUser ? "你" : "Cursor",
+            failed ? "失败" : isUser ? "你" : speaker,
             entry.text || "",
             failed ? "fail" : isUser ? "user" : isAnswer ? "answer" : "",
           );
@@ -1547,6 +1589,7 @@
 
     function followChat(chatId) {
       state.chatId = chatId;
+      state.manualProvider = "";
       state.viewKey = "";
       state.pendingQuestion = "";
       state.inputHistory = [];
@@ -1592,7 +1635,7 @@
       const text = document.querySelector("#create-choice-text");
       const turns = list[0].usage && list[0].usage.turns ? list[0].usage.turns + " 轮" : "尚无对话";
       const extra = list.length > 1 ? "，另有 " + (list.length - 1) + " 条同目录会话" : "";
-      text.textContent = "已有「" + sessionLabel(list[0]) + "」（" + turns + "）" + extra + "。用旧的还是新建？";
+      text.textContent = "已有 " + providerName(list[0].provider) + " 会话「" + sessionLabel(list[0]) + "」（" + turns + "）" + extra + "。用旧的还是新建？";
       panel.hidden = false;
     }
 
@@ -1679,6 +1722,7 @@
         box.focus();
         return;
       }
+      const provider = document.querySelector("#new-provider")?.value || state.provider || "cursor";
       if (!forceNew) hideCreateChoice();
       button.disabled = true;
       pick.disabled = true;
@@ -1689,7 +1733,7 @@
         const response = await fetch("/api/create", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cwd, forceNew: Boolean(forceNew) }),
+          body: JSON.stringify({ cwd, provider, forceNew: Boolean(forceNew) }),
         });
         const json = await response.json();
         if (json.existing && json.chatId) {
@@ -1775,14 +1819,17 @@
       applyModelSelect(current);
     }
 
-    async function loadModels() {
+    async function loadModels(providerOverride) {
       const select = document.querySelector("#model");
+      const target = providerOverride || state.provider || "cursor";
       try {
-        const response = await fetch("/api/models");
+        const response = await fetch("/api/models?provider=" + encodeURIComponent(target));
         const json = await response.json();
         if (!response.ok || !json.ok) throw new Error(json.message || "模型列表加载失败");
+        if ((providerOverride || state.provider || "cursor") !== target) return;
+        state.modelsProvider = target;
         fillModelSelect(json.models || []);
-        select.title = "下一条消息使用这个模型";
+        select.title = "下一条消息使用这个模型（" + providerName(target) + "）";
       } catch (error) {
         select.title = error.message || "模型列表加载失败";
       }
@@ -1810,11 +1857,21 @@
       const value = String(proxy || "").trim();
       state.proxy = value;
       const btn = document.querySelector("#toggle-proxy");
+      const box = document.querySelector("#proxy-box");
       const input = document.querySelector("#proxy-url");
+      const isQwen = state.provider === "qwen-code";
       if (btn) {
-        const short = value.replace(/^https?:\/\//i, "");
-        btn.textContent = value ? "代理：" + short : "代理：直连";
-        btn.title = value ? "当前代理 " + value + "（点击修改）" : "设置 Cursor CLI 访问外网的 HTTP 代理";
+        if (isQwen) {
+          btn.textContent = "代理：Qwen直连";
+          btn.disabled = true;
+          btn.title = "Qwen Code 固定直连（不走代理），代理设置仅对 Cursor 生效";
+          if (box) box.hidden = true;
+        } else {
+          btn.disabled = false;
+          const short = value.replace(/^https?:\/\//i, "");
+          btn.textContent = value ? "代理：" + short : "代理：直连";
+          btn.title = value ? "当前代理 " + value + "（仅 Cursor 使用，点击修改）" : "设置 Cursor CLI 访问外网的 HTTP/HTTPS 代理";
+        }
       }
       if (input && document.activeElement !== input && document.querySelector("#proxy-box")?.hidden) {
         input.value = value;
@@ -1850,28 +1907,89 @@
       }
     }
 
-    function applyApiKeyState(hasApiKey) {
-      const configured = Boolean(hasApiKey);
-      state.hasApiKey = configured;
+    function applyProviderUI(provider) {
+      const next = provider === "qwen-code" ? "qwen-code" : "cursor";
+      const changed = state.provider !== next;
+      state.provider = next;
+      const sel = document.querySelector("#provider");
+      if (sel && document.activeElement !== sel) sel.value = next;
+      const newSel = document.querySelector("#new-provider");
+      if (newSel && document.activeElement !== newSel) newSel.value = next;
+      const baseInput = document.querySelector("#qwen-baseurl");
+      const modelInput = document.querySelector("#qwen-model");
+      const isQwen = next === "qwen-code";
+      if (baseInput) {
+        baseInput.hidden = !isQwen;
+        if (isQwen && document.activeElement !== baseInput && document.querySelector("#apikey-box")?.hidden) {
+          baseInput.value = state.qwen.baseUrl || "";
+        }
+      }
+      if (modelInput) {
+        modelInput.hidden = !isQwen;
+        if (isQwen && document.activeElement !== modelInput && document.querySelector("#apikey-box")?.hidden) {
+          modelInput.value = state.qwen.defaultModel || "";
+        }
+      }
+      refreshApiKeyButton();
+      applyProxyState(state.proxy);
+      if (changed || state.modelsProvider !== next) loadModels(next);
+    }
+
+    function refreshApiKeyButton() {
       const btn = document.querySelector("#toggle-apikey");
       const clearBtn = document.querySelector("#clear-apikey");
+      const saveBtn = document.querySelector("#save-apikey");
+      const input = document.querySelector("#apikey-input");
+      const isQwen = state.provider === "qwen-code";
+      const configured = isQwen ? Boolean(state.qwen.hasApiKey) : Boolean(state.hasApiKey);
       if (btn) {
-        btn.textContent = configured ? "API Key：已配置" : "API Key：默认";
-        btn.title = configured
-          ? "已配置自定义 API Key（不回显明文，点击可验证替换或恢复默认）"
-          : "配置或修改 Cursor API Key（先验证再替换，不回显明文）";
+        if (isQwen) {
+          const cliTag = state.qwen.installed ? "" : " · 缺CLI";
+          btn.textContent = (configured ? "Qwen Key：已配置" : "Qwen Key：未配置") + cliTag;
+          btn.title = (configured
+            ? "已配置 Qwen Code API Key（不回显明文，点击可修改 Base URL / 模型或替换 Key）"
+            : "配置 Qwen Code 的 Base URL、默认模型与 API Key（无 Key 也可先存接口配置；填 Key 时先验证再替换）")
+            + (state.qwen.installed ? "" : "；当前本机未检测到 qwen 命令（npm i -g @qwen-code/qwen-code）");
+        } else {
+          btn.textContent = configured ? "API Key：已配置" : "API Key：默认";
+          btn.title = configured
+            ? "已配置自定义 Cursor API Key（不回显明文，点击可验证替换或恢复默认）"
+            : "配置或修改 Cursor API Key（先验证再替换，不回显明文）";
+        }
+      }
+      if (input) {
+        input.placeholder = isQwen ? "输入 Qwen / OpenAI 兼容 Key（可留空先存地址）" : "输入新 Cursor API Key（不回显）";
+      }
+      if (saveBtn) {
+        saveBtn.textContent = isQwen && !(input && input.value.trim()) ? "保存 / 验证" : "验证并保存";
       }
       if (clearBtn) clearBtn.hidden = !configured;
     }
 
+    function applyApiKeyState(hasApiKey, qwenInfo) {
+      state.hasApiKey = Boolean(hasApiKey);
+      if (qwenInfo && typeof qwenInfo === "object") {
+        state.qwen = {
+          installed: Boolean(qwenInfo.installed),
+          hasApiKey: Boolean(qwenInfo.hasApiKey),
+          baseUrl: qwenInfo.baseUrl || state.qwen.baseUrl,
+          defaultModel: qwenInfo.defaultModel || state.qwen.defaultModel,
+        };
+      }
+      refreshApiKeyButton();
+    }
+
     async function saveApiKey(clear) {
       const input = document.querySelector("#apikey-input");
+      const baseInput = document.querySelector("#qwen-baseurl");
+      const modelInput = document.querySelector("#qwen-model");
       const saveBtn = document.querySelector("#save-apikey");
       const clearBtn = document.querySelector("#clear-apikey");
       const note = document.querySelector("#apikey-note");
       if (!input || !note) return;
+      const isQwen = state.provider === "qwen-code";
       const candidate = clear ? "" : input.value.trim();
-      if (!clear && !candidate) {
+      if (!isQwen && !clear && !candidate) {
         note.textContent = "请输入新的 API Key";
         note.style.color = "var(--fail)";
         input.focus();
@@ -1880,13 +1998,23 @@
       input.value = "";
       if (saveBtn) saveBtn.disabled = true;
       if (clearBtn) clearBtn.disabled = true;
-      note.textContent = clear ? "正在恢复默认认证…" : "正在验证 API Key…";
+      note.textContent = clear
+        ? "正在恢复默认认证…"
+        : (isQwen && !candidate ? "正在保存 Qwen 接口配置…" : "正在验证 API Key…");
       note.style.color = "";
       try {
+        const payload = isQwen
+          ? {
+            provider: "qwen-code",
+            baseUrl: baseInput ? baseInput.value.trim() : state.qwen.baseUrl,
+            defaultModel: modelInput ? modelInput.value.trim() : state.qwen.defaultModel,
+            ...(clear ? { clear: true } : candidate ? { apiKey: candidate } : {}),
+          }
+          : (clear ? { provider: "cursor", clear: true } : { provider: "cursor", apiKey: candidate });
         const response = await fetch("/api/api-key", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(clear ? { clear: true } : { apiKey: candidate }),
+          body: JSON.stringify(payload),
         });
         const json = await response.json();
         if (!response.ok || !json.ok) {
@@ -1894,9 +2022,24 @@
           note.style.color = "var(--fail)";
           return;
         }
+        if (isQwen) {
+          state.qwen.hasApiKey = Boolean(json.hasApiKey);
+          if (json.baseUrl) state.qwen.baseUrl = json.baseUrl;
+          if (json.defaultModel) state.qwen.defaultModel = json.defaultModel;
+          if (baseInput) baseInput.value = state.qwen.baseUrl;
+          if (modelInput) modelInput.value = state.qwen.defaultModel;
+          refreshApiKeyButton();
+          if (Array.isArray(json.models) && json.models.length) fillModelSelect(json.models);
+          else loadModels("qwen-code");
+          note.textContent = clear
+            ? "已清除自定义 Key"
+            : (json.savedConfigOnly ? "接口地址与默认模型已保存（等你拿到 Key 后再填入验证即可）" : "验证通过，Key 已替换生效");
+          note.style.color = "";
+          return;
+        }
         applyApiKeyState(Boolean(json.hasApiKey));
         if (Array.isArray(json.models) && json.models.length) fillModelSelect(json.models);
-        else loadModels();
+        else loadModels("cursor");
         note.textContent = json.hasApiKey ? "验证通过，已替换生效" : "已恢复本机默认登录";
         note.style.color = "";
       } catch (error) {
@@ -1919,19 +2062,22 @@
       const json = await response.json().catch(() => null);
       if (!json) return;
       applyProxyState(json.proxy || "");
-      applyApiKeyState(Boolean(json.hasApiKey));
+      applyApiKeyState(Boolean(json.hasApiKey), json.qwen);
       const chats = json.chats || [];
-      const current = chats.find((chat) => chat.chatId === state.chatId);
-      if (current) {
-        applyModelSelect(current.modelId || "");
-        applyModeSelect(current.mode || "");
-      }
       if (!state.chatId) {
         state.chatId = json.activeChatId || "";
         if (state.chatId) history.replaceState(null, "", "/?chat=" + state.chatId);
+        else if (!state.manualProvider && json.defaultProvider) applyProviderUI(json.defaultProvider);
       } else if (seenChatIds && !state.running) {
         const arrived = chats.find((chat) => chat.chatId && !seenChatIds.has(chat.chatId));
         if (arrived && arrived.chatId !== state.chatId) followChat(arrived.chatId);
+      }
+      const current = chats.find((chat) => chat.chatId === state.chatId);
+      if (current) {
+        state.chatProvider = current.provider === "qwen-code" ? "qwen-code" : "cursor";
+        if (!state.manualProvider) applyProviderUI(state.chatProvider);
+        if (state.provider === state.chatProvider) applyModelSelect(current.modelId || "");
+        applyModeSelect(current.mode || "");
       }
       seenChatIds = new Set(chats.map((chat) => chat.chatId));
       const runningIds = json.runningChatIds || [];
@@ -1981,6 +2127,7 @@
 
     function selectChat(chatId) {
       state.chatId = chatId;
+      state.manualProvider = "";
       state.viewKey = "";
       state.pendingQuestion = "";
       state.inputHistory = [];
@@ -2129,8 +2276,9 @@
           openBtn.type = "button";
           openBtn.className = "open" + (chat.chatId === state.chatId ? " active" : "") + (busy ? " busy" : "");
           const label = sessionLabel(chat);
-          openBtn.textContent = (busy ? "处理中 · " : "") + label;
-          openBtn.title = (chat.name ? chat.chatId + " · " : "") + (chat.cwd || "");
+          const tag = chat.provider === "qwen-code" ? "[Qwen] " : "";
+          openBtn.textContent = (busy ? "处理中 · " : "") + tag + label;
+          openBtn.title = "[" + providerName(chat.provider) + "] " + (chat.name ? chat.chatId + " · " : "") + (chat.cwd || "");
           openBtn.addEventListener("click", () => selectChat(chat.chatId));
           const rename = document.createElement("button");
           rename.type = "button";
@@ -2504,8 +2652,59 @@
       return text;
     }
 
+    async function ensureChatForSelectedProvider() {
+      const targetProvider = state.provider || "cursor";
+      if (state.chatId && state.chatProvider === targetProvider) return true;
+      if (state.chatId && !state.hasHistory && !state.running && !state.remoteRunning) {
+        const res = await fetch("/api/model", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chatId: state.chatId, provider: targetProvider }),
+        }).catch(() => null);
+        const json = res ? await res.json().catch(() => null) : null;
+        if (json && json.ok && json.provider === targetProvider) {
+          state.chatProvider = targetProvider;
+          state.manualProvider = "";
+          return true;
+        }
+      }
+      const cwd = state.cwd || document.querySelector("#new-cwd")?.value.trim() || "";
+      if (!cwd) return Boolean(state.chatId);
+      const res = await fetch("/api/create", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cwd, provider: targetProvider, forceNew: false }),
+      }).catch(() => null);
+      const json = res ? await res.json().catch(() => null) : null;
+      if (!json) return false;
+      if (json.existing && json.chatId) {
+        await fetch("/api/attach", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chatId: json.chatId, cwd }),
+        }).catch(() => null);
+        state.chatProvider = targetProvider;
+        state.manualProvider = "";
+        followChat(json.chatId);
+        await loadState();
+        return true;
+      }
+      if (json.ok && json.chatId) {
+        state.chatProvider = targetProvider;
+        state.manualProvider = "";
+        followChat(json.chatId);
+        await loadState();
+        return true;
+      }
+      return false;
+    }
+
     async function sendText(text, choiceId) {
-      if (!text || !state.chatId) return;
+      if (!text) return;
+      if (!state.running && !state.remoteRunning && (!state.chatId || state.chatProvider !== state.provider)) {
+        await ensureChatForSelectedProvider();
+      }
+      if (!state.chatId) return;
       if (state.running || state.remoteRunning) {
         enqueue(text, choiceId);
         flushQueueToServer();
@@ -2553,7 +2752,7 @@
         let buffer = "";
         const applyEvent = (item) => {
           if (!item || state.chatId !== sentChat) return;
-          if (item.type === "model" && item.model) meta.textContent = state.cwd + " · " + sessionLabel(state) + " · " + item.model;
+          if (item.type === "model" && item.model) meta.textContent = "[" + providerName(state.chatProvider) + "] " + state.cwd + " · " + sessionLabel(state) + " · " + item.model;
           if (item.type === "thinking") toolLine.textContent = "思考中";
           if (item.type === "tool") toolLine.textContent = item.done ? "当前没有工具调用" : "正在调用：" + item.name;
           if (item.type === "step") {
@@ -2626,7 +2825,8 @@
       event.preventDefault();
       const box = document.querySelector("#message");
       const text = box.value.trim();
-      if (!text || !state.chatId) return;
+      const cwdFallback = state.cwd || document.querySelector("#new-cwd")?.value.trim() || "";
+      if (!text || (!state.chatId && !cwdFallback)) return;
       box.value = "";
       sendText(text);
     });
@@ -2635,6 +2835,7 @@
     document.querySelector("#create-chat").addEventListener("click", () => createChatFromPage(false));
     document.querySelector("#reuse-chat").addEventListener("click", () => reuseExistingChat());
     document.querySelector("#force-new-chat").addEventListener("click", () => createChatFromPage(true));
+    document.querySelector("#new-provider").addEventListener("change", () => hideCreateChoice());
     document.querySelector("#new-cwd").addEventListener("input", () => hideCreateChoice());
     document.querySelector("#new-cwd").addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -2643,6 +2844,33 @@
       }
     });
 
+    document.querySelector("#provider").addEventListener("change", async (event) => {
+      const next = event.currentTarget.value === "qwen-code" ? "qwen-code" : "cursor";
+      state.manualProvider = next;
+      state.modelId = "";
+      applyProviderUI(next);
+      document.querySelector("#apikey-note").textContent = "";
+      if (state.chatId && !state.hasHistory && !state.running && !state.remoteRunning) {
+        const res = await fetch("/api/model", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chatId: state.chatId, provider: next }),
+        }).catch(() => null);
+        const json = res ? await res.json().catch(() => null) : null;
+        if (json && json.ok && json.provider === next) {
+          state.chatProvider = next;
+          state.manualProvider = "";
+          await loadState();
+          await refresh();
+        }
+      } else {
+        fetch("/api/model", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ defaultProvider: next }),
+        }).catch(() => null);
+      }
+    });
     document.querySelector("#model").addEventListener("change", (event) => {
       state.modelId = event.currentTarget.value;
       if (state.chatId) saveModel(state.chatId, state.modelId);
@@ -2687,12 +2915,40 @@
     document.querySelector("#toggle-apikey").addEventListener("click", () => {
       const box = document.querySelector("#apikey-box");
       const input = document.querySelector("#apikey-input");
+      const baseInput = document.querySelector("#qwen-baseurl");
+      const modelInput = document.querySelector("#qwen-model");
       const note = document.querySelector("#apikey-note");
       box.hidden = !box.hidden;
       input.value = "";
-      note.textContent = "";
-      if (!box.hidden) input.focus();
+      if (!box.hidden) {
+        if (state.provider === "qwen-code") {
+          if (baseInput) baseInput.value = state.qwen.baseUrl || "";
+          if (modelInput) modelInput.value = state.qwen.defaultModel || "";
+          note.textContent = state.qwen.installed
+            ? "Qwen 固定直连不走代理；默认百炼 Token Plan（auto / qwen4-max 等），填 Key 后在线验证再替换"
+            : "提示：本机未装 qwen CLI（npm i -g @qwen-code/qwen-code）；可先配地址或等拿到 Key 再验证";
+          note.style.color = "";
+        } else {
+          note.textContent = "";
+        }
+        refreshApiKeyButton();
+        input.focus();
+      } else {
+        note.textContent = "";
+      }
     });
+    document.querySelector("#apikey-input").addEventListener("input", () => refreshApiKeyButton());
+    for (const selector of ["#qwen-baseurl", "#qwen-model"]) {
+      document.querySelector(selector).addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          saveApiKey(false);
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          document.querySelector("#apikey-box").hidden = true;
+        }
+      });
+    }
     document.querySelector("#save-apikey").addEventListener("click", () => saveApiKey(false));
     document.querySelector("#clear-apikey").addEventListener("click", () => saveApiKey(true));
     document.querySelector("#apikey-input").addEventListener("keydown", (event) => {

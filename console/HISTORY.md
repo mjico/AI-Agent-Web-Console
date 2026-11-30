@@ -1,5 +1,19 @@
 # WebAI 开发历史
 
+## 2026-11-30
+
+- 新增 **Qwen Code**（`@qwen-code/qwen-code`）多供应商接入，同一控制台可并行管理 Cursor 与 Qwen Code 会话：
+  - 左侧「新开会话」与输入框上方工具栏都能选服务；切到另一供应商时自动新建或附着对应会话，选择记为 `defaultProvider`，会话列表与对话头部标注 `[Qwen]`，模型、模式、API Key 全部按供应商各存一份。
+  - `qwen` CLI 自动定位：`QWEN_CODE_BIN` → npm 全局目录 / `~/.qwen/bin` / `PATH`；Windows 下解析 `qwen.cmd` 里的 js 入口直接用当前 Node 启动并隐藏黑窗，未安装时提示 `npm install -g @qwen-code/qwen-code`。
+  - 「API Key」面板按供应商自适应，Qwen 下多出 **Base URL** 与**默认模型**两项，没有 Key 也能先保存接口配置。默认对接阿里云百炼 **Token Plan**（`https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`、模型 `auto`，内置 `qwen4-max`、`qwen3.8-max`、`qwen3.8-flash`、`qwen3.7-plus`、`deepseek-v4-pro`、`glm-5.3`、`kimi-k2.5` 等清单）；旧的 DashScope + `qwen3-coder-plus` 默认值在未配置 Key 时自动迁移到新地址。
+  - 校验流程：先 `GET /models` 拉目录（最多 80 个，命中后作为工具栏模型下拉的真实清单），再 `POST /chat/completions`（`max_tokens: 1`）探活；不指定地址时按 Key 前缀（`sk-sp-` → Token Plan / Coding Plan 系列，其余 → DashScope 系列）逐个候选地址自动探测，命中即用。失败按原因细分提示（如 Token Plan 返回 `Invalid API-key`、旧 Coding Plan 返回 `token expired` 时提示去 Token Plan 页面重新生成 Key），通过后才原子替换并脱敏，全程不回显明文。
+  - 每轮启动前同步 `~/.qwen/settings.json`（`$version: 4`）：把模型清单写进 `modelProviders.openai`（按 Base URL 选择 `BAILIAN_TOKEN_PLAN_API_KEY` / `BAILIAN_CODING_PLAN_API_KEY` / `DASHSCOPE_API_KEY` 等 `envKey`），并设 `security.auth.selectedType: openai` 与 `model.name`，文件权限 `0600`、不落明文 Key；进程环境另注入 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL`。
+  - **Qwen Code 强制直连不走代理**：验证接口与调用 `qwen` CLI 时都剥离 `HTTP_PROXY` / `HTTPS_PROXY`、不传 `--proxy`，工具栏代理按钮在 Qwen 下置灰显示「代理：Qwen直连」，与 Cursor 的代理设置互不干扰。
+  - 模式映射：默认 / Agent → `--approval-mode yolo`，Plan / Ask → `plan`，Ask 追加只读系统提示（只回答与分析，不改文件、不执行有副作用的命令）；已配置 Key 时附加 `--auth-type openai`。
+  - 适配无头 `stream-json`：`stream_event` 的 `text_delta` / `thinking_delta` 增量文本与思考流、`tool_use` / `tool_result` 工具步骤、带 `questions` 入参的工具调用（如 `ask_user_question`）转成选择卡片；从事件里捕获 `session_id` 持久化为 `nativeSessionId` 并用 `--resume` 续接，遇到 `No saved session found` 时清空该 ID 自动重开一轮。整段文本覆盖增量时不再重复拼接。
+  - 监控时间线兼容 Qwen 工具名（`edit` / `write_file` / `notebook_edit` / `read_file` / `grep_search` / `glob` / `run_shell_command` 等）与 `content` 字段、`interleavedOutput` 合并输出，「修改 / 读取 / 命令」分类和前后对比照常可用。
+  - 历史记录改从 `~/.qwen/projects|tmp/<项目哈希>/chats/[archive/]<id>.jsonl` 解析（兼容 `type: user/assistant`、`tool_result`、`turn_ended`，跳过 `thought` 片段），Qwen 会话的终端同步状态恒为已就绪。
+
 ## 2026-11-27
 
 - 修复 `AskQuestion` 选择题反复追问与重复插入：提交选择或跳过后立即核销服务端 `pendingChoice` 并记录题目签名，同一题不再重弹；选择卡片增加「提交选择 / 跳过」按钮与双击提交，前后端同时拦截完全相同的排队/插入内容。

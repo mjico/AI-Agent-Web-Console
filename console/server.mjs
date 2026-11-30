@@ -2,9 +2,11 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -58,31 +60,217 @@ function emptyUsage() {
   return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0 };
 }
 
+const LEGACY_DEFAULT_QWEN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+const DEFAULT_QWEN_BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+const DEFAULT_QWEN_MODEL = "auto";
+const BUILTIN_QWEN_MODELS = [
+  { id: "auto", name: "Token Plan auto" },
+  { id: "qwen4-max", name: "Qwen4 Max" },
+  { id: "qwen3.8-max", name: "Qwen3.8 Max" },
+  { id: "qwen3.8-flash", name: "Qwen3.8 Flash" },
+  { id: "qwen3.7-max", name: "Qwen3.7 Max" },
+  { id: "qwen3.7-plus", name: "Qwen3.7 Plus" },
+  { id: "qwen3.6-plus", name: "Qwen3.6 Plus" },
+  { id: "qwen3.6-flash", name: "Qwen3.6 Flash" },
+  { id: "qwen3-coder-plus", name: "Qwen3 Coder Plus" },
+  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+  { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
+  { id: "glm-5.3", name: "GLM-5.3" },
+  { id: "glm-5.2", name: "GLM-5.2" },
+  { id: "glm-5", name: "GLM-5" },
+  { id: "kimi-k2.5", name: "Kimi K2.5" },
+  { id: "MiniMax-M2.5", name: "MiniMax M2.5" },
+];
+const AUTO_DISCOVER_QWEN_BASE_URLS = [
+  "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+  "https://coding.dashscope.aliyuncs.com/v1",
+  "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+  "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+  "https://coding-intl.dashscope.aliyuncs.com/v1",
+  "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+];
+const BUILTIN_QWEN_BASE_URL_SET = new Set([
+  DEFAULT_QWEN_BASE_URL,
+  LEGACY_DEFAULT_QWEN_BASE_URL,
+  ...AUTO_DISCOVER_QWEN_BASE_URLS,
+]);
+
+function cleanProvider(value) {
+  return String(value || "").trim().toLowerCase() === "qwen-code" ? "qwen-code" : "cursor";
+}
+
+function cleanBaseUrl(value) {
+  let raw = String(value || "").trim();
+  if (!raw) return { ok: true, baseUrl: DEFAULT_QWEN_BASE_URL };
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)) raw = `https://${raw}`;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, message: "Base URL 格式不对，例如 https://dashscope.aliyuncs.com/compatible-mode/v1" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, message: "Base URL 只支持 http:// 或 https://" };
+  }
+  if (!parsed.hostname) return { ok: false, message: "Base URL 缺少主机名" };
+  let cleaned = raw.replace(/\/+$/, "");
+  if (!parsed.pathname || parsed.pathname === "/") {
+    if (/coding(?:-intl)?\.dashscope\.aliyuncs\.com$/i.test(parsed.hostname)) {
+      cleaned = `${cleaned}/v1`;
+    } else if (/(?:\.maas\.aliyuncs\.com|dashscope(?:-intl|-us)?\.aliyuncs\.com|maas\.(?:qianwenaiapi|qwencloudapi)\.com)$/i.test(parsed.hostname)) {
+      cleaned = `${cleaned}/compatible-mode/v1`;
+    }
+  }
+  return { ok: true, baseUrl: cleaned };
+}
+
+function normalizeQwenState(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const urlCheck = cleanBaseUrl(obj.baseUrl);
+  const apiCheck = cleanApiKey(obj.apiKey);
+  const hasKey = apiCheck.ok && Boolean(apiCheck.apiKey);
+  let baseUrl = urlCheck.ok ? urlCheck.baseUrl : DEFAULT_QWEN_BASE_URL;
+  let defaultModel = cleanModelId(obj.defaultModel) || DEFAULT_QWEN_MODEL;
+  if (!hasKey && baseUrl === LEGACY_DEFAULT_QWEN_BASE_URL && defaultModel === "qwen3-coder-plus") {
+    baseUrl = DEFAULT_QWEN_BASE_URL;
+    defaultModel = DEFAULT_QWEN_MODEL;
+  }
+  const models = Array.isArray(obj.models)
+    ? obj.models.filter((item) => item && typeof item.id === "string" && cleanModelId(item.id)).slice(0, 80)
+    : [];
+  return {
+    apiKey: hasKey ? apiCheck.apiKey : "",
+    baseUrl,
+    defaultModel,
+    models,
+  };
+}
+
 function loadState() {
   try {
     const data = JSON.parse(fs.readFileSync(statePath, "utf8"));
     return {
       activeChatId: data.activeChatId || null,
+      defaultProvider: cleanProvider(data.defaultProvider),
       proxy: typeof data.proxy === "string" ? data.proxy : "",
       apiKey: typeof data.apiKey === "string" ? data.apiKey : "",
+      qwen: normalizeQwenState(data.qwen),
       chats: Array.isArray(data.chats) ? data.chats : [],
     };
   } catch {
-    return { activeChatId: null, proxy: "", apiKey: "", chats: [] };
+    return {
+      activeChatId: null,
+      defaultProvider: "cursor",
+      proxy: "",
+      apiKey: "",
+      qwen: normalizeQwenState(null),
+      chats: [],
+    };
   }
 }
 
 function saveState(state) {
   const prev = loadState();
+  const defaultProvider = state.defaultProvider ? cleanProvider(state.defaultProvider) : prev.defaultProvider;
   const proxy = typeof state.proxy === "string" ? state.proxy : prev.proxy;
   const apiKey = typeof state.apiKey === "string" ? state.apiKey : prev.apiKey;
+  const qwen = state.qwen ? normalizeQwenState({ ...prev.qwen, ...state.qwen }) : prev.qwen;
+  const hasQwenCustom = Boolean(
+    qwen.apiKey
+    || qwen.baseUrl !== DEFAULT_QWEN_BASE_URL
+    || qwen.defaultModel !== DEFAULT_QWEN_MODEL
+    || (qwen.models && qwen.models.length),
+  );
   const next = {
     activeChatId: state.activeChatId ?? null,
+    ...(defaultProvider !== "cursor" ? { defaultProvider } : {}),
     ...(proxy ? { proxy } : {}),
     ...(apiKey ? { apiKey } : {}),
+    ...(hasQwenCustom ? { qwen } : {}),
     chats: Array.isArray(state.chats) ? state.chats : [],
   };
   fs.writeFileSync(statePath, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+function configuredQwen() {
+  return loadState().qwen;
+}
+
+function listQwenModels() {
+  const qwen = configuredQwen();
+  const defaultId = qwen.defaultModel || DEFAULT_QWEN_MODEL;
+  const seen = new Set();
+  const list = [];
+  const add = (id, name) => {
+    const clean = cleanModelId(id);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    list.push({ id: clean, name: name || clean, isDefault: clean === defaultId });
+  };
+  const builtinDefault = BUILTIN_QWEN_MODELS.find((item) => item.id === defaultId);
+  add(defaultId, builtinDefault ? builtinDefault.name : defaultId);
+  for (const item of qwen.models || []) add(item.id, item.name || item.id);
+  for (const item of BUILTIN_QWEN_MODELS) add(item.id, item.name);
+  return list;
+}
+
+function nodeToolsDir() {
+  try {
+    const text = fs.readFileSync(path.join(root, ".tools", "node-home.txt"), "utf8").trim();
+    if (text && fs.existsSync(text)) return text;
+  } catch { /* optional */ }
+  return "";
+}
+
+function findQwenBin() {
+  const custom = String(process.env.QWEN_CODE_BIN || "").trim();
+  if (custom && fs.existsSync(custom)) return custom;
+  const home = homeDir();
+  const toolsDir = nodeToolsDir();
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    const direct = [
+      toolsDir ? path.join(toolsDir, "qwen.cmd") : "",
+      toolsDir ? path.join(toolsDir, "qwen.exe") : "",
+      path.join(appData, "npm", "qwen.cmd"),
+      path.join(home, ".qwen", "bin", "qwen.exe"),
+      path.join(home, ".qwen", "bin", "qwen.cmd"),
+      path.join(localAppData, "qwen-code", "bin", "qwen.exe"),
+      path.join(path.dirname(process.execPath), "qwen.cmd"),
+    ].filter(Boolean);
+    for (const item of direct) {
+      if (fs.existsSync(item)) return item;
+    }
+    for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
+      const clean = dir.trim();
+      if (!clean) continue;
+      for (const name of ["qwen.exe", "qwen.cmd"]) {
+        const candidate = path.join(clean, name);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return "";
+  }
+  const direct = [
+    toolsDir ? path.join(toolsDir, "bin", "qwen") : "",
+    path.join(home, ".qwen", "bin", "qwen"),
+    path.join(home, ".local", "bin", "qwen"),
+    path.join(path.dirname(process.execPath), "qwen"),
+    "/usr/local/bin/qwen",
+    "/usr/bin/qwen",
+  ].filter(Boolean);
+  for (const item of direct) {
+    if (fs.existsSync(item)) return item;
+  }
+  for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
+    const clean = dir.trim();
+    if (!clean) continue;
+    const candidate = path.join(clean, "qwen");
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return "";
 }
 
 function cleanApiKey(value) {
@@ -104,9 +292,10 @@ function stripAnsi(text) {
 }
 
 function redactSecret(text, secret) {
-  const clean = stripAnsi(text).trim();
-  if (!secret) return clean;
-  return clean.split(secret).join("***");
+  let clean = stripAnsi(text).trim();
+  const secrets = [secret, configuredApiKey(), configuredQwen().apiKey].filter(Boolean);
+  for (const item of secrets) clean = clean.split(item).join("***");
+  return clean;
 }
 
 function cleanProxyUrl(value) {
@@ -120,7 +309,7 @@ function cleanProxyUrl(value) {
     return { ok: false, message: "代理地址格式不对，例如 http://127.0.0.1:9910" };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, message: "Cursor CLI 只支持 http:// 或 https:// 代理（不支持 socks）" };
+    return { ok: false, message: "代理只支持 http:// 或 https://（不支持 socks）" };
   }
   if (!parsed.hostname) return { ok: false, message: "代理地址缺少主机名" };
   return { ok: true, proxy: raw.replace(/\/+$/, "") };
@@ -131,11 +320,7 @@ function configuredProxy() {
   return saved.ok ? saved.proxy : "";
 }
 
-function cliEnv(overrideApiKey) {
-  const env = { ...process.env, CURSOR_INVOKED_AS: process.platform === "win32" ? "agent.cmd" : "agent" };
-  const apiKey = typeof overrideApiKey === "string" ? overrideApiKey : configuredApiKey();
-  if (apiKey) env.CURSOR_API_KEY = apiKey;
-  else if (overrideApiKey === "") delete env.CURSOR_API_KEY;
+function applyProxyEnv(env) {
   const proxy = configuredProxy();
   if (proxy) {
     env.HTTPS_PROXY = proxy;
@@ -152,12 +337,328 @@ function cliEnv(overrideApiKey) {
   return env;
 }
 
+function cliEnv(overrideApiKey) {
+  const env = { ...process.env, CURSOR_INVOKED_AS: process.platform === "win32" ? "agent.cmd" : "agent" };
+  const apiKey = typeof overrideApiKey === "string" ? overrideApiKey : configuredApiKey();
+  if (apiKey) env.CURSOR_API_KEY = apiKey;
+  else if (overrideApiKey === "") delete env.CURSOR_API_KEY;
+  return applyProxyEnv(env);
+}
+
+function stripProxyEnv(env) {
+  for (const key of [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "GLOBAL_AGENT_HTTP_PROXY",
+    "GLOBAL_AGENT_HTTPS_PROXY",
+  ]) {
+    delete env[key];
+  }
+  env.NO_PROXY = "*";
+  env.no_proxy = "*";
+  return env;
+}
+
+function qwenEnvKeyForBaseUrl(baseUrl) {
+  const base = String(baseUrl || "");
+  if (/token-plan\.[^/]+\.maas\.aliyuncs\.com/i.test(base)) return "BAILIAN_TOKEN_PLAN_API_KEY";
+  if (/coding(?:-intl)?\.dashscope\.aliyuncs\.com/i.test(base)) return "BAILIAN_CODING_PLAN_API_KEY";
+  if (/token-plan\.maas\.(?:qianwenaiapi|qwencloudapi)\.com/i.test(base)) return "QWENCLOUD_TOKEN_PLAN_API_KEY";
+  if (/maas\.(?:qianwenaiapi|qwencloudapi)\.com/i.test(base)) return "QWENCLOUD_API_KEY";
+  if (/dashscope/i.test(base)) return "DASHSCOPE_API_KEY";
+  return "OPENAI_API_KEY";
+}
+
+function qwenEnv(modelId) {
+  const qwen = configuredQwen();
+  const env = {
+    ...process.env,
+    QWEN_CODE_SUPPRESS_YOLO_WARNING: "1",
+    QWEN_DISABLE_AUTO_TITLE: "1",
+    NO_COLOR: "1",
+  };
+  const chosenModel = cleanModelId(modelId) || qwen.defaultModel || DEFAULT_QWEN_MODEL;
+  if (qwen.apiKey) {
+    const base = qwen.baseUrl || DEFAULT_QWEN_BASE_URL;
+    const providerEnvKey = qwenEnvKeyForBaseUrl(base);
+    env.OPENAI_API_KEY = qwen.apiKey;
+    env.OPENAI_BASE_URL = base;
+    env.OPENAI_MODEL = chosenModel;
+    env[providerEnvKey] = qwen.apiKey;
+  }
+  return stripProxyEnv(env);
+}
+
+function syncQwenSettingsForTurn(modelId) {
+  const qwen = configuredQwen();
+  if (!qwen.apiKey) return;
+  const base = qwen.baseUrl || DEFAULT_QWEN_BASE_URL;
+  const envKey = qwenEnvKeyForBaseUrl(base);
+  const chosenModel = cleanModelId(modelId) || qwen.defaultModel || DEFAULT_QWEN_MODEL;
+  const targetDir = qwenRuntimeDirs()[0] || path.join(homeDir(), ".qwen");
+  if (!targetDir) return;
+  const settingsPath = path.join(targetDir, "settings.json");
+  let existing = {};
+  try {
+    if (fs.existsSync(settingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+    }
+  } catch { /* ignore broken settings.json */ }
+  const catalog = listQwenModels();
+  if (!catalog.some((item) => item.id === chosenModel)) {
+    catalog.unshift({ id: chosenModel, name: chosenModel });
+  }
+  const prevProviders = existing.modelProviders && typeof existing.modelProviders === "object"
+    ? existing.modelProviders
+    : {};
+  const prevOpenai = Array.isArray(prevProviders.openai) ? prevProviders.openai : [];
+  const managedIds = new Set(catalog.map((item) => item.id));
+  const keptOpenai = prevOpenai.filter((entry) => entry && typeof entry === "object" && !managedIds.has(entry.id));
+  const nextOpenai = [
+    ...catalog.map((item) => ({
+      id: item.id,
+      name: item.name || item.id,
+      baseUrl: base,
+      envKey,
+    })),
+    ...keptOpenai,
+  ];
+  const nextSettings = {
+    $version: typeof existing.$version === "number" && existing.$version >= 4 ? existing.$version : 4,
+    ...existing,
+    modelProviders: {
+      ...prevProviders,
+      openai: nextOpenai,
+    },
+    security: {
+      ...(existing.security && typeof existing.security === "object" ? existing.security : {}),
+      auth: {
+        ...(existing.security?.auth && typeof existing.security.auth === "object" ? existing.security.auth : {}),
+        selectedType: "openai",
+      },
+    },
+    model: {
+      ...(existing.model && typeof existing.model === "object" ? existing.model : {}),
+      name: chosenModel,
+    },
+  };
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`, { mode: 0o600 });
+  } catch { /* best-effort provider capability sync */ }
+}
+
+function httpJsonRequest(targetUrl, { method = "GET", headers = {}, body = "", proxyUrl = "", timeoutMs = 20000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(targetUrl);
+    const payload = body ? Buffer.from(body, "utf8") : null;
+    const reqHeaders = {
+      accept: "application/json",
+      ...headers,
+      ...(payload ? { "content-length": String(payload.length) } : {}),
+    };
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const sendOver = (transport, options) => {
+      const req = transport.request(options, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* plain text response */ }
+          done(null, { status: res.statusCode || 0, text, json });
+        });
+      });
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error("请求超时，请检查网络、Base URL 或代理设置"));
+      });
+      req.on("error", done);
+      if (payload) req.write(payload);
+      req.end();
+    };
+    const bypassProxy = target.hostname === "127.0.0.1" || target.hostname === "localhost" || target.hostname === "::1";
+    if (proxyUrl && !bypassProxy) {
+      const proxy = new URL(proxyUrl);
+      const proxyTransport = proxy.protocol === "https:" ? https : http;
+      const proxyAuth = proxy.username
+        ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password || "")}`).toString("base64")}`
+        : "";
+      if (target.protocol === "http:") {
+        sendOver(proxyTransport, {
+          host: proxy.hostname,
+          port: proxy.port || (proxy.protocol === "https:" ? 443 : 80),
+          method,
+          path: target.toString(),
+          headers: {
+            ...reqHeaders,
+            host: target.host,
+            ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+          },
+        });
+        return;
+      }
+      const targetPort = Number(target.port) || 443;
+      const connectReq = proxyTransport.request({
+        host: proxy.hostname,
+        port: proxy.port || (proxy.protocol === "https:" ? 443 : 80),
+        method: "CONNECT",
+        path: `${target.hostname}:${targetPort}`,
+        headers: {
+          host: `${target.hostname}:${targetPort}`,
+          ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+        },
+      });
+      connectReq.setTimeout(timeoutMs, () => {
+        connectReq.destroy(new Error("连接代理超时"));
+      });
+      connectReq.on("error", done);
+      connectReq.on("connect", (res, socket) => {
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          done(new Error(`代理连接失败（HTTP ${res.statusCode}）`));
+          return;
+        }
+        const tlsSocket = tls.connect({ socket, servername: target.hostname });
+        tlsSocket.on("error", done);
+        sendOver(https, {
+          host: target.hostname,
+          port: targetPort,
+          method,
+          path: `${target.pathname}${target.search}`,
+          headers: reqHeaders,
+          createConnection: () => tlsSocket,
+        });
+      });
+      connectReq.end();
+      return;
+    }
+    sendOver(target.protocol === "https:" ? https : http, {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || undefined,
+      method,
+      path: `${target.pathname}${target.search}`,
+      headers: reqHeaders,
+      agent: false,
+    });
+  });
+}
+
+async function verifyQwenApiKey({ apiKey, baseUrl, defaultModel, explicitBaseUrl = false }) {
+  // Qwen / 阿里云百炼直连，不走代理
+  const proxyUrl = "";
+  const authHeaders = {
+    authorization: `Bearer ${apiKey}`,
+    "user-agent": "QwenCode/0.29.1",
+  };
+  const orderedAuto = apiKey.startsWith("sk-sp-")
+    ? [
+      "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "https://coding.dashscope.aliyuncs.com/v1",
+      "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+      "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "https://coding-intl.dashscope.aliyuncs.com/v1",
+      "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+    ]
+    : [
+      "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "https://maas.qianwenaiapi.com/compatible-mode/v1",
+      "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    ];
+  const candidates = !explicitBaseUrl
+    ? [...new Set([...(baseUrl ? [baseUrl] : []), ...orderedAuto])]
+    : [baseUrl];
+  const errors = [];
+  for (const candidateBase of candidates) {
+    const isTokenPlan = /token-plan\./i.test(candidateBase);
+    let models = [];
+    try {
+      const first = await httpJsonRequest(`${candidateBase}/models`, {
+        method: "GET",
+        headers: authHeaders,
+        proxyUrl,
+        timeoutMs: 10000,
+      });
+      if (first.status === 401 || first.status === 403) {
+        errors.push(`${candidateBase}: ${first.json?.error?.message || first.json?.message || first.text || `HTTP ${first.status}`}`);
+        continue;
+      }
+      if (first.status === 200 && first.json && Array.isArray(first.json.data)) {
+        models = first.json.data
+          .map((item) => {
+            const id = cleanModelId(item?.id);
+            return id ? { id, name: item?.name || id } : null;
+          })
+          .filter(Boolean)
+          .slice(0, 80);
+      }
+    } catch (error) {
+      errors.push(`${candidateBase}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    const desired = cleanModelId(defaultModel) || DEFAULT_QWEN_MODEL;
+    const modelIds = new Set(models.map((item) => item.id));
+    let probeModel = desired;
+    if (!isTokenPlan && probeModel === "auto") {
+      probeModel = "qwen3-coder-plus";
+    }
+    if (modelIds.size > 0 && !modelIds.has(probeModel) && !(isTokenPlan && probeModel === "auto")) {
+      const preferred = ["auto", "qwen4-max", "qwen3.8-max", "qwen3.7-plus", "qwen3-coder-plus", "qwen3.6-plus", "qwen3.5-plus"]
+        .find((id) => modelIds.has(id));
+      probeModel = preferred || models[0].id;
+    }
+    try {
+      const second = await httpJsonRequest(`${candidateBase}/chat/completions`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: probeModel,
+          messages: [{ role: "user", content: "你好" }],
+          max_tokens: 1,
+        }),
+        proxyUrl,
+        timeoutMs: 15000,
+      });
+      if (second.status >= 200 && second.status < 300) {
+        return { baseUrl: candidateBase, defaultModel: probeModel, models };
+      }
+      errors.push(`${candidateBase}: ${second.json?.error?.message || second.json?.message || second.text || `HTTP ${second.status}`}`);
+    } catch (error) {
+      errors.push(`${candidateBase}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const combined = errors.join(" | ");
+  if (/invalid access token or token expired/i.test(combined) && /Invalid API-key provided/i.test(combined)) {
+    throw new Error("直连校验未通过：百炼 Token Plan 返回 Invalid API-key，旧版 Coding Plan 返回 token expired。请确认在百炼「Token Plan（个人版/团队版）」页面生成并复制新的 API Key（旧版 Coding Plan 的过期/重置 Key 不能用于 Token Plan）");
+  }
+  if (/invalid access token or token expired/i.test(combined)) {
+    throw new Error("直连校验未通过（invalid access token or token expired）：该 Key 已过期或已在控制台重置，请重新复制/生成新的 API Key");
+  }
+  const detail = errors[0] || "接口验证失败";
+  throw new Error(redactSecret(detail, apiKey) || "接口验证失败");
+}
+
 function sessionOf(chatId) {
   let session = sessions.get(chatId);
   if (!session) {
     const saved = loadState().chats.find((item) => item.chatId === chatId);
     session = {
       chatId,
+      provider: cleanProvider(saved?.provider),
+      nativeSessionId: typeof saved?.nativeSessionId === "string" ? saved.nativeSessionId : "",
       cwd: saved?.cwd || "",
       name: saved?.name || "",
       model: saved?.model || "",
@@ -359,11 +860,15 @@ async function promptInitialPassword() {
 function rememberChat(chatId, cwd) {
   const session = sessionOf(chatId);
   session.cwd = cwd || session.cwd;
+  const provider = cleanProvider(session.provider);
+  session.provider = provider;
   const state = loadState();
   const now = new Date().toISOString();
   const chats = state.chats.filter((item) => item.chatId !== chatId);
   chats.unshift({
     chatId,
+    ...(provider !== "cursor" ? { provider } : {}),
+    ...(session.nativeSessionId ? { nativeSessionId: session.nativeSessionId } : {}),
     cwd: session.cwd,
     name: session.name || "",
     model: session.model,
@@ -376,7 +881,7 @@ function rememberChat(chatId, cwd) {
     updatedAt: now,
   });
   saveState({ activeChatId: chatId, chats: chats.slice(0, 40) });
-  if (session.cwd) rememberCwd(chatId, session.cwd);
+  if (session.cwd && provider === "cursor") rememberCwd(chatId, session.cwd);
   return session;
 }
 
@@ -404,17 +909,20 @@ function sameCwd(left, right) {
   }
 }
 
-function findChatsForCwd(cwd) {
+function findChatsForCwd(cwd, provider = "cursor") {
+  const targetProvider = cleanProvider(provider);
   const resolved = path.resolve(cwd);
   const seen = new Set();
   const chats = [];
   for (const item of loadState().chats || []) {
     if (!item?.chatId || !item?.cwd || !chatIdPattern.test(item.chatId)) continue;
+    if (cleanProvider(item.provider) !== targetProvider) continue;
     if (!sameCwd(item.cwd, resolved)) continue;
     if (seen.has(item.chatId)) continue;
     seen.add(item.chatId);
     chats.push({
       chatId: item.chatId,
+      provider: targetProvider,
       cwd: path.resolve(item.cwd),
       name: item.name || "",
       model: item.model || "",
@@ -422,24 +930,27 @@ function findChatsForCwd(cwd) {
       updatedAt: item.updatedAt || "",
     });
   }
-  try {
-    const data = JSON.parse(fs.readFileSync(cwdIndexPath, "utf8"));
-    const rows = Array.isArray(data) ? data : data ? [data] : [];
-    for (const row of rows) {
-      if (!row?.chatId || !row?.cwd || !chatIdPattern.test(row.chatId)) continue;
-      if (!sameCwd(row.cwd, resolved) || seen.has(row.chatId)) continue;
-      seen.add(row.chatId);
-      chats.push({
-        chatId: row.chatId,
-        cwd: path.resolve(row.cwd),
-        name: "",
-        model: "",
-        usage: emptyUsage(),
-        updatedAt: "",
-      });
+  if (targetProvider === "cursor") {
+    try {
+      const data = JSON.parse(fs.readFileSync(cwdIndexPath, "utf8"));
+      const rows = Array.isArray(data) ? data : data ? [data] : [];
+      for (const row of rows) {
+        if (!row?.chatId || !row?.cwd || !chatIdPattern.test(row.chatId)) continue;
+        if (!sameCwd(row.cwd, resolved) || seen.has(row.chatId)) continue;
+        seen.add(row.chatId);
+        chats.push({
+          chatId: row.chatId,
+          provider: "cursor",
+          cwd: path.resolve(row.cwd),
+          name: "",
+          model: "",
+          usage: emptyUsage(),
+          updatedAt: "",
+        });
+      }
+    } catch {
+      // ignore missing index
     }
-  } catch {
-    // ignore missing index
   }
   chats.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
   return chats;
@@ -551,7 +1062,10 @@ function listModels() {
   return modelListTask;
 }
 
-function createChatId() {
+function createChatId(provider = "cursor") {
+  if (cleanProvider(provider) === "qwen-code") {
+    return Promise.resolve(crypto.randomUUID());
+  }
   return new Promise((resolve, reject) => {
     const options = {
       cwd: root,
@@ -674,7 +1188,49 @@ try {
   });
 }
 
+function qwenRuntimeDirs() {
+  const dirs = [
+    process.env.QWEN_RUNTIME_DIR,
+    process.env.QWEN_HOME,
+    path.join(homeDir(), ".qwen"),
+  ].filter((item) => typeof item === "string" && item.trim());
+  return [...new Set(dirs.map((item) => path.resolve(item.trim())))];
+}
+
+function findQwenTranscript(chatId) {
+  const saved = loadState().chats.find((item) => item.chatId === chatId);
+  const mem = sessions.get(chatId);
+  const targetIds = [...new Set([mem?.nativeSessionId, saved?.nativeSessionId, chatId].filter(Boolean))];
+  for (const base of qwenRuntimeDirs()) {
+    for (const bucket of ["projects", "tmp"]) {
+      const parent = path.join(base, bucket);
+      if (!fs.existsSync(parent)) continue;
+      let dirs = [];
+      try { dirs = fs.readdirSync(parent); } catch { continue; }
+      for (const dir of dirs) {
+        for (const id of targetIds) {
+          const direct = path.join(parent, dir, "chats", `${id}.jsonl`);
+          if (fs.existsSync(direct)) return direct;
+          const archived = path.join(parent, dir, "chats", "archive", `${id}.jsonl`);
+          if (fs.existsSync(archived)) return archived;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function chatProviderOf(chatId) {
+  const mem = sessions.get(chatId);
+  if (mem?.provider) return cleanProvider(mem.provider);
+  const saved = loadState().chats.find((item) => item.chatId === chatId);
+  return cleanProvider(saved?.provider);
+}
+
 function findTranscript(chatId) {
+  if (chatProviderOf(chatId) === "qwen-code") {
+    return findQwenTranscript(chatId);
+  }
   const projects = path.join(homeDir(), ".cursor", "projects");
   if (!fs.existsSync(projects)) return null;
   for (const name of fs.readdirSync(projects)) {
@@ -699,8 +1255,14 @@ const previewCache = new Map();
 function textFromTranscriptRow(row) {
   const content = row?.message?.content;
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.filter((part) => part && part.type === "text").map((part) => part.text || "").join("\n");
+  if (Array.isArray(content)) {
+    return content.filter((part) => part && part.type === "text").map((part) => part.text || "").join("\n");
+  }
+  const parts = row?.message?.parts;
+  if (Array.isArray(parts)) {
+    return parts.filter((part) => part && typeof part.text === "string" && !part.thought).map((part) => part.text).join("\n");
+  }
+  return "";
 }
 
 function chatPreview(chatId) {
@@ -728,7 +1290,8 @@ function chatPreview(chatId) {
       } catch {
         continue;
       }
-      if (row.role !== "user") continue;
+      if (row.isSidechain) continue;
+      if (row.role !== "user" && row.type !== "user") continue;
       text = titleFromText(textFromTranscriptRow(row));
       if (text) break;
     }
@@ -747,6 +1310,7 @@ function publicChat(item) {
   const name = item.name || "";
   return {
     chatId: item.chatId,
+    provider: cleanProvider(item.provider),
     cwd: item.cwd || "",
     name,
     preview: name ? "" : chatPreview(item.chatId),
@@ -771,23 +1335,27 @@ function toolScroll(input, result) {
     args.description,
     data.command,
     args.command,
-    data.working_directory || data.workingDirectory || args.working_directory || args.workingDirectory,
+    data.working_directory || data.workingDirectory || data.dir_path || data.directory || args.working_directory || args.workingDirectory,
     data.prompt || data.task,
     args.prompt || args.task,
-    data.path || data.file_path || data.target_directory,
-    args.path || args.file_path,
+    data.path || data.file_path || data.absolute_path || data.target_directory,
+    args.path || args.file_path || args.absolute_path,
   ].filter((item) => typeof item === "string" && item.trim());
-  if (typeof data.old_string === "string" || typeof data.new_string === "string" || typeof data.contents === "string") {
-    parts.push(["--- 原来的内容", data.old_string || "", "+++ 写成", data.new_string || data.contents || ""].join("\n"));
+  const written = typeof data.contents === "string" ? data.contents : (typeof data.content === "string" ? data.content : undefined);
+  if (typeof data.old_string === "string" || typeof data.new_string === "string" || typeof written === "string") {
+    parts.push(["--- 原来的内容", data.old_string || "", "+++ 写成", data.new_string || written || ""].join("\n"));
   }
   const out = unwrapToolResult(result);
   if (out && typeof out === "object") {
     if (out.exitCode != null) parts.push(`exit ${out.exitCode}`);
     if (typeof out.stdout === "string" && out.stdout.trim()) parts.push(["--- stdout", out.stdout].join("\n"));
     if (typeof out.stderr === "string" && out.stderr.trim()) parts.push(["--- stderr", out.stderr].join("\n"));
-    if (!String(out.stdout || "").trim() && !String(out.stderr || "").trim() && typeof out.interleavedOutput === "string" && out.interleavedOutput.trim()) {
-      parts.push(["--- output", out.interleavedOutput].join("\n"));
+    if (!String(out.stdout || "").trim() && !String(out.stderr || "").trim()) {
+      const merged = out.interleavedOutput || out.output || out.content || "";
+      if (typeof merged === "string" && merged.trim()) parts.push(["--- output", merged].join("\n"));
     }
+  } else if (typeof result === "string" && result.trim()) {
+    parts.push(["--- output", result].join("\n"));
   }
   let text = parts.join("\n\n").trim();
   if (text.length > 16000) text = `${text.slice(0, 16000)}\n…（已截断，子代理滚屏会在点开后继续加载）`;
@@ -920,6 +1488,7 @@ function slimInput(input) {
   delete copy.hasOutputRedirect;
   delete copy.simpleCommands;
   if (typeof copy.contents === "string") copy.contents = clip(copy.contents, 8000);
+  if (typeof copy.content === "string") copy.content = clip(copy.content, 8000);
   if (typeof copy.new_string === "string") copy.new_string = clip(copy.new_string, 8000);
   if (typeof copy.old_string === "string") copy.old_string = clip(copy.old_string, 8000);
   if (typeof copy.command === "string") copy.command = clip(copy.command, 4000);
@@ -942,26 +1511,38 @@ function slimResult(result) {
 
 function summarizeTool(name, input) {
   const data = input || {};
-  const file = data.path || data.file_path || data.target_directory || "";
-  if (name === "StrReplace" || name === "Write" || name === "Edit" || name === "Delete") {
-    const added = String(data.new_string || data.contents || "").split("\n").filter((line) => line.length);
+  const lower = String(name || "").toLowerCase();
+  const file = data.path || data.file_path || data.absolute_path || data.target_directory || data.dir_path || "";
+  if (
+    name === "StrReplace" || name === "Write" || name === "Edit" || name === "Delete"
+    || lower === "edit" || lower === "replace" || lower === "write_file" || lower === "notebook_edit"
+  ) {
+    const written = typeof data.contents === "string" ? data.contents : (typeof data.content === "string" ? data.content : "");
+    const added = String(data.new_string || written || "").split("\n").filter((line) => line.length);
     const removed = String(data.old_string || "").split("\n").filter((line) => line.length);
+    const isWrite = name === "Write" || lower === "write_file";
     const preview = (name === "Delete" ? removed : added).slice(0, 16).map((line) => `${name === "Delete" ? "- " : "+ "}${line}`).join("\n");
     return {
       kind: "edit",
       label: "修改",
       title: file || name,
-      stat: name === "Write" ? `写入 ${added.length} 行` : `+${added.length} / -${removed.length}`,
+      stat: isWrite ? `写入 ${added.length} 行` : `+${added.length} / -${removed.length}`,
       detail: clip(preview, 1600),
     };
   }
-  if (name === "Read") return { kind: "read", label: "读取", title: file || name, stat: "", detail: "" };
-  if (name === "Grep" || name === "Glob") {
-    return { kind: "search", label: "搜索", title: data.pattern || data.glob_pattern || name, stat: file, detail: "" };
+  if (name === "Read" || lower === "read_file" || lower === "read_many_files") {
+    const multi = Array.isArray(data.paths) ? data.paths.join(", ") : "";
+    return { kind: "read", label: "读取", title: file || multi || name, stat: "", detail: "" };
   }
-  if (name === "Shell") {
+  if (
+    name === "Grep" || name === "Glob"
+    || lower === "grep_search" || lower === "search_file_content" || lower === "glob" || lower === "list_directory" || lower === "ls"
+  ) {
+    return { kind: "search", label: "搜索", title: data.pattern || data.query || data.glob_pattern || file || name, stat: file, detail: "" };
+  }
+  if (name === "Shell" || lower === "run_shell_command" || lower === "shell" || lower === "bash") {
     const command = String(data.command || "");
-    const cwd = data.working_directory || data.workingDirectory || "";
+    const cwd = data.working_directory || data.workingDirectory || data.dir_path || data.directory || "";
     return {
       kind: "shell",
       label: "命令",
@@ -1045,28 +1626,44 @@ function parseTranscript(chatId) {
     } catch {
       continue;
     }
-    if (row.role === "user" || row.role === "assistant") {
+    if (row.isSidechain) continue;
+    const role = row.role === "user" || row.role === "assistant"
+      ? row.role
+      : (row.type === "user" || row.type === "assistant" ? row.type : "");
+    if (role === "user" || role === "assistant") {
       const content = row.message?.content;
-      const text = visibleText(textFromContent(content), row.role);
+      const parts = Array.isArray(row.message?.parts) ? row.message.parts : null;
+      const rawText = parts
+        ? parts.filter((part) => part && typeof part.text === "string" && !part.thought).map((part) => part.text).join("")
+        : textFromContent(content);
+      const text = visibleText(rawText, role);
       if (text) {
         total += 1;
-        if (row.role === "user") {
+        if (role === "user") {
           flushSkipped();
           turnTools = 0;
         }
-        messages.push({ role: row.role === "user" ? "user" : "assistant", text });
+        messages.push({ role: role === "user" ? "user" : "assistant", text });
         if (messages.length > HISTORY_LIMIT) messages.shift();
-        pushEntry({ type: row.role === "user" ? "user" : "assistant", text });
+        pushEntry({ type: role === "user" ? "user" : "assistant", text });
       }
-      for (const item of Array.isArray(content) ? content : []) {
-        if (!item || (item.type !== "tool_use" && item.type !== "tool_call")) continue;
+      const rawToolItems = [
+        ...(Array.isArray(content) ? content.filter((item) => item && (item.type === "tool_use" || item.type === "tool_call")) : []),
+        ...(parts ? parts.filter((part) => part && part.functionCall).map((part) => ({
+          type: "tool_use",
+          id: part.functionCall.id || "",
+          name: part.functionCall.name,
+          input: part.functionCall.args || {},
+        })) : []),
+      ];
+      for (const item of rawToolItems) {
         const name = item.name || item.toolName || "工具";
         const toolInput = item.input || item.args || {};
         const summary = summarizeTool(name, toolInput);
         tools.push(name);
         if (tools.length > 8) tools.shift();
         const step = {
-          id: `file-${total}-${entries.length}-${name}`,
+          id: item.id || `file-${total}-${entries.length}-${name}`,
           type: "tool",
           ...summary,
           name,
@@ -1081,6 +1678,18 @@ function parseTranscript(chatId) {
         else {
           turnTools += 1;
           pushEntry(step);
+        }
+      }
+    } else if (row.type === "tool_result" && row.toolCallResult) {
+      const callId = row.toolCallResult.callId || "";
+      const target = callId ? [...steps].reverse().find((item) => item.id === callId) : steps[steps.length - 1];
+      if (target) {
+        if (row.toolCallResult.error) target.status = "error";
+        const outText = typeof row.toolCallResult.resultDisplay === "string"
+          ? row.toolCallResult.resultDisplay
+          : (row.toolCallResult.resultDisplay?.fileDiff || "");
+        if (outText) {
+          target.scroll = toolScroll(null, { output: outText });
         }
       }
     } else if (row.type === "turn_ended") {
@@ -1104,10 +1713,10 @@ function parseTranscript(chatId) {
 
 function addUsage(total, usage) {
   if (!usage) return;
-  total.inputTokens += Number(usage.inputTokens) || 0;
-  total.outputTokens += Number(usage.outputTokens) || 0;
-  total.cacheReadTokens += Number(usage.cacheReadTokens) || 0;
-  total.cacheWriteTokens += Number(usage.cacheWriteTokens) || 0;
+  total.inputTokens += Number(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokenCount ?? usage.prompt_tokens) || 0;
+  total.outputTokens += Number(usage.outputTokens ?? usage.output_tokens ?? usage.candidatesTokenCount ?? usage.completion_tokens) || 0;
+  total.cacheReadTokens += Number(usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? usage.cachedContentTokenCount) || 0;
+  total.cacheWriteTokens += Number(usage.cacheWriteTokens ?? usage.cache_creation_input_tokens) || 0;
   total.turns += 1;
 }
 
@@ -1250,8 +1859,13 @@ function snapshot(chatId, turns) {
   if (messages.length > HISTORY_LIMIT) messages.splice(0, messages.length - HISTORY_LIMIT);
   const tools = [...transcript.tools];
   if (session.tool && !tools.includes(session.tool)) tools.push(session.tool);
+  const provider = cleanProvider(session.provider);
+  const missingNote = provider === "qwen-code"
+    ? (session.note || "等待发送首条消息（Qwen Code）")
+    : "终端进度尚未同步";
   return {
     chatId,
+    provider,
     cwd: session.cwd,
     name: session.name || "",
     preview: session.name ? "" : chatPreview(chatId),
@@ -1261,14 +1875,14 @@ function snapshot(chatId, turns) {
     pendingPrompt: session.promptFailed ? session.pendingPrompt || "" : "",
     status,
     tool: session.tool,
-    note: transcript.found ? session.note : "终端进度尚未同步",
+    note: transcript.found ? session.note : missingNote,
     usage: session.usage,
     messages,
     entries: ordered,
     omitted,
     tools,
     steps: mergeSteps(transcript.steps || [], session.steps || []),
-    terminalSync: transcript.found ? "ok" : "missing",
+    terminalSync: transcript.found || provider === "qwen-code" ? "ok" : "missing",
     running: busy,
     pendingChoice: session.pendingChoice || null,
   };
@@ -1286,23 +1900,25 @@ function questionList(value) {
     const options = [];
     for (const option of rawOptions) {
       if (!option || typeof option !== "object") continue;
-      const label = String(option.label || option.Label || "").trim();
-      const id = String(option.id || option.Id || label).trim();
+      const baseLabel = String(option.label || option.Label || "").trim();
+      const desc = String(option.description || "").trim();
+      const label = desc && baseLabel && !baseLabel.includes(desc) ? `${baseLabel} — ${desc}` : baseLabel;
+      const id = String(option.id || option.Id || baseLabel).trim();
       if (!label || !id || id === "__other__") continue;
       options.push({ id, label });
     }
     if (!options.length) continue;
-    const prompt = String(question.prompt || question.promptMarkdown || question.Prompt || "").trim();
+    const prompt = String(question.prompt || question.promptMarkdown || question.Prompt || question.question || "").trim();
     if (!prompt) continue;
     questions.push({
-      id: String(question.id || question.Id || questions.length + 1),
+      id: String(question.id || question.Id || question.header || questions.length + 1),
       prompt,
-      allowMultiple: Boolean(question.allowMultiple || question.allow_multiple),
+      allowMultiple: Boolean(question.allowMultiple || question.allow_multiple || question.multiSelect),
       options,
     });
   }
   if (!questions.length) return null;
-  const title = String(value.title || value.Title || "需要你选择").trim() || "需要你选择";
+  const title = String(value.title || value.Title || raw[0]?.header || "需要你选择").trim() || "需要你选择";
   return { title, questions };
 }
 
@@ -1446,7 +2062,82 @@ function cliArgs(chatId, prompt, modelId, mode) {
   ];
 }
 
+function qwenCliArgs(session, modelId, mode) {
+  const qwen = configuredQwen();
+  const picked = cleanMode(mode);
+  const approval = picked === "plan" || picked === "ask" ? "plan" : "yolo";
+  const chosenModel = cleanModelId(modelId) || (qwen.apiKey ? (qwen.defaultModel || DEFAULT_QWEN_MODEL) : "");
+  const args = [
+    "--output-format",
+    "stream-json",
+    "--include-partial-messages",
+    "--approval-mode",
+    approval,
+  ];
+  if (qwen.apiKey) args.push("--auth-type", "openai");
+  if (chosenModel) args.push("--model", chosenModel);
+  if (session.nativeSessionId) args.push("--resume", session.nativeSessionId);
+  if (picked === "ask") {
+    args.push("--append-system-prompt", "当前为 Ask 只读问答模式：请只回答问题、阅读或分析代码，不要修改文件或执行有副作用的命令。");
+  }
+  return args;
+}
+
+function resolveCmdJsEntry(cmdFile) {
+  try {
+    const content = fs.readFileSync(cmdFile, "utf8");
+    const match = content.match(/%~dp0\\([^\r\n"]+?\.m?js)"/i) || content.match(/%dp0%\\([^\r\n"]+?\.m?js)"/i);
+    if (match && match[1]) {
+      const target = path.resolve(path.dirname(cmdFile), match[1]);
+      if (fs.existsSync(target)) return target;
+    }
+  } catch { /* fallback to cmd.exe */ }
+  return "";
+}
+
+function runQwenCli(session, cwd, prompt, modelId, mode) {
+  const bin = findQwenBin();
+  if (!bin) {
+    throw new Error("未检测到 qwen 命令，请先执行 npm install -g @qwen-code/qwen-code 安装 Qwen Code CLI（或设置 QWEN_CODE_BIN）。");
+  }
+  syncQwenSettingsForTurn(modelId);
+  const args = qwenCliArgs(session, modelId, mode);
+  const options = {
+    cwd: cwd || root,
+    env: qwenEnv(modelId),
+    stdio: ["pipe", "pipe", "pipe"],
+  };
+  let child;
+  if (/\.(m?js)$/i.test(bin)) {
+    if (process.platform === "win32") options.windowsHide = true;
+    child = spawn(process.execPath, [bin, ...args], options);
+  } else if (process.platform === "win32") {
+    options.windowsHide = true;
+    if (/\.(cmd|bat)$/i.test(bin)) {
+      const jsEntry = resolveCmdJsEntry(bin);
+      if (jsEntry) {
+        child = spawn(process.execPath, [jsEntry, ...args], options);
+      } else {
+        child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, ...args], options);
+      }
+    } else {
+      child = spawn(bin, args, options);
+    }
+  } else {
+    child = spawn(bin, args, options);
+  }
+  if (child.stdin) {
+    child.stdin.on("error", () => {});
+    child.stdin.end(String(prompt || ""), "utf8");
+  }
+  return child;
+}
+
 function runCli(chatId, cwd, prompt, modelId, mode) {
+  const session = sessionOf(chatId);
+  if (cleanProvider(session.provider) === "qwen-code") {
+    return runQwenCli(session, cwd, prompt, modelId, mode);
+  }
   const args = cliArgs(chatId, prompt, modelId, mode);
   const options = {
     cwd: cwd || root,
@@ -1564,15 +2255,29 @@ function sameReply(leftText, rightText) {
   return left === right || left.startsWith(right) || right.startsWith(left) || left.endsWith(`\n${right}`) || right.endsWith(`\n${left}`);
 }
 
-function appendAssistant(session, piece, fresh) {
+function appendAssistant(session, piece, fresh, isDelta = false) {
   const chunk = String(piece || "");
+  if (isDelta) {
+    if (!chunk) {
+      const last = session.live[session.live.length - 1];
+      return last?.role === "assistant" ? last.text : "";
+    }
+    const last = session.live[session.live.length - 1];
+    if (!fresh && last?.role === "assistant") {
+      last.text += chunk;
+      return last.text;
+    }
+    if (!chunk.trim()) return "";
+    session.live.push({ role: "assistant", text: chunk });
+    return chunk;
+  }
   if (!chunk.trim()) {
     const last = session.live[session.live.length - 1];
     return last?.role === "assistant" ? last.text : "";
   }
   const last = session.live[session.live.length - 1];
   if (!fresh && last?.role === "assistant") {
-    if (chunk.startsWith(last.text)) last.text = chunk;
+    if (chunk.startsWith(last.text) || normalizeText(chunk) === normalizeText(last.text)) last.text = chunk.trim();
     else if (!last.text.startsWith(chunk)) last.text += chunk;
     return last.text;
   }
@@ -1667,6 +2372,40 @@ function pullJsonValues(buffer) {
   return { values, rest: valueStart < 0 ? "" : buffer.slice(valueStart) };
 }
 
+function closeOpenThinking(session, emit, endMs) {
+  const open = [...session.steps].reverse().find((step) => step.id === "thinking-open");
+  if (!open) return;
+  const end = endMs || Date.now();
+  open.durationMs = Math.max(0, end - open.startedAt);
+  open.status = "done";
+  open.id = `thinking-${end}`;
+  open.raw = capRaw({ type: "thinking", subtype: "completed", durationMs: open.durationMs });
+  emit({ type: "step", step: open });
+}
+
+function openThinkingStep(session, emit, startMs, text) {
+  let open = [...session.steps].reverse().find((step) => step.id === "thinking-open");
+  if (!open) {
+    open = {
+      id: "thinking-open",
+      kind: "thinking",
+      label: "思考",
+      name: "思考",
+      title: "思考",
+      status: "running",
+      startedAt: startMs || Date.now(),
+      durationMs: null,
+      source: "live",
+      scroll: "",
+      raw: "",
+    };
+    pushStep(session.steps, open);
+    emit({ type: "step", step: open });
+  }
+  if (text) open.scroll = clip(`${open.scroll || ""}${text}`, 12000);
+  emit({ type: "thinking", text: text || "" });
+}
+
 function handleStreamLine(session, line, emit) {
   let event;
   try {
@@ -1674,39 +2413,49 @@ function handleStreamLine(session, line, emit) {
   } catch {
     return;
   }
-  if (event.type === "system" && event.subtype === "init") {
+  if (cleanProvider(session.provider) === "qwen-code" && typeof event.session_id === "string" && event.session_id.trim()) {
+    const sid = event.session_id.trim();
+    if (session.nativeSessionId !== sid) {
+      session.nativeSessionId = sid;
+      rememberChat(session.chatId, session.cwd);
+    }
+  }
+  if (event.type === "system" && (event.subtype === "init" || event.subtype === "session_start")) {
     session.model = event.model || session.model;
-    emit({ type: "model", model: session.model });
+    if (session.model) emit({ type: "model", model: session.model });
+    return;
+  }
+  if (event.type === "stream_event") {
+    const inner = event.event || {};
+    if (inner.type === "content_block_delta" && inner.delta) {
+      if (inner.delta.type === "thinking_delta") {
+        openThinkingStep(session, emit, Date.now(), inner.delta.thinking || "");
+        return;
+      }
+      if (inner.delta.type === "text_delta" && inner.delta.text) {
+        closeOpenThinking(session, emit);
+        const last = session.live[session.live.length - 1];
+        const fresh = session.assistantBreak || last?.role !== "assistant";
+        const text = appendAssistant(session, inner.delta.text, fresh, true);
+        if (text) {
+          session.assistantBreak = false;
+          session.streamedAssistant = true;
+          emit({ type: "assistant", text, fresh });
+        }
+        return;
+      }
+    }
+    if (inner.type === "message_stop") {
+      closeOpenThinking(session, emit);
+    }
     return;
   }
   if (event.type === "thinking") {
-    const open = [...session.steps].reverse().find((step) => step.id === "thinking-open");
     if (event.subtype === "completed") {
-      if (open) {
-        const end = event.timestamp_ms || Date.now();
-        open.durationMs = Math.max(0, end - open.startedAt);
-        open.status = "done";
-        open.id = `thinking-${end}`;
-        open.raw = capRaw({ type: "thinking", subtype: "completed", durationMs: open.durationMs });
-        emit({ type: "step", step: open });
-      }
-    } else if (!open) {
-      const step = {
-        id: "thinking-open",
-        kind: "thinking",
-        label: "思考",
-        name: "思考",
-        title: "思考",
-        status: "running",
-        startedAt: event.timestamp_ms || Date.now(),
-        durationMs: null,
-        source: "live",
-        raw: "",
-      };
-      pushStep(session.steps, step);
-      emit({ type: "step", step });
+      closeOpenThinking(session, emit, event.timestamp_ms || Date.now());
+    } else {
+      openThinkingStep(session, emit, event.timestamp_ms || Date.now(), event.text || "");
     }
-    emit({ type: "thinking", text: event.text || "" });
     return;
   }
   if (event.type === "interaction_query") {
@@ -1714,17 +2463,87 @@ function handleStreamLine(session, line, emit) {
     return;
   }
   if (event.type === "assistant") {
-    const piece = textFromContent(event.message?.content) || event.text || "";
-    const last = session.live[session.live.length - 1];
-    const fresh = session.assistantBreak || last?.role !== "assistant";
-    const text = appendAssistant(session, piece, fresh);
-    if (text) {
-      session.assistantBreak = false;
-      emit({ type: "assistant", text, fresh });
+    if (event.message?.model && !session.model) {
+      session.model = event.message.model;
+      emit({ type: "model", model: session.model });
     }
-    for (const name of toolsFromContent(event.message?.content)) {
+    const contentList = Array.isArray(event.message?.content) ? event.message.content : [];
+    for (const part of contentList) {
+      if (part && part.type === "thinking" && part.thinking) {
+        openThinkingStep(session, emit, Date.now(), part.thinking);
+        closeOpenThinking(session, emit);
+      }
+    }
+    const piece = textFromContent(event.message?.content) || event.text || "";
+    if (piece) {
+      closeOpenThinking(session, emit);
+      const last = session.live[session.live.length - 1];
+      const fresh = !session.streamedAssistant && (session.assistantBreak || last?.role !== "assistant");
+      const text = appendAssistant(session, piece, fresh, false);
+      if (text) {
+        session.assistantBreak = false;
+        session.streamedAssistant = false;
+        emit({ type: "assistant", text, fresh });
+      }
+    }
+    for (const part of contentList) {
+      if (!part || (part.type !== "tool_use" && part.type !== "tool_call")) continue;
+      const name = String(part.name || part.toolName || "工具");
+      const callId = stepCallId(part, name);
+      if (cleanProvider(session.provider) === "qwen-code") {
+        session.assistantBreak = true;
+        session.streamedAssistant = false;
+        if (!session.steps.some((item) => item.id === callId)) {
+          const input = part.input || part.args || {};
+          const summary = summarizeTool(name, input);
+          const step = {
+            id: callId,
+            type: "tool",
+            ...summary,
+            name,
+            status: "running",
+            startedAt: Date.now(),
+            durationMs: null,
+            source: "live",
+            scroll: toolScroll(input),
+            raw: capRaw({ name, input: slimInput(input) }),
+          };
+          pushStep(session.steps, step);
+          emit({ type: "step", step });
+          publishChoice(session, part, emit);
+        }
+      }
       session.tool = name;
       emit({ type: "tool", name });
+    }
+    return;
+  }
+  if (event.type === "user" && Array.isArray(event.message?.content)) {
+    for (const part of event.message.content) {
+      if (!part || part.type !== "tool_result") continue;
+      const callId = String(part.tool_use_id || part.id || "").trim();
+      const runningSteps = session.steps.filter((item) => item.status === "running");
+      const step = (callId ? session.steps.find((item) => item.id === callId) : null)
+        || (runningSteps.length === 1 ? runningSteps[0] : null);
+      const rawOut = typeof part.content === "string"
+        ? part.content
+        : Array.isArray(part.content)
+          ? part.content.map((c) => (typeof c === "string" ? c : c?.text || "")).join("\n")
+          : "";
+      const resultObj = part.is_error ? { error: { output: rawOut } } : { output: rawOut };
+      if (step) {
+        const prevInput = (() => {
+          try { return JSON.parse(step.raw)?.input || {}; } catch { return {}; }
+        })();
+        const end = Date.now();
+        step.durationMs = Math.max(0, end - (step.startedAt || end));
+        step.status = part.is_error ? "error" : "done";
+        step.scroll = toolScroll(prevInput, resultObj);
+        step.raw = capRaw({ name: step.name, input: slimInput(prevInput), result: slimResult(resultObj) });
+        emit({ type: "step", step });
+      }
+      session.tool = "";
+      emit({ type: "tool", name: step?.name || "工具", done: true });
     }
     return;
   }
@@ -1778,11 +2597,23 @@ function handleStreamLine(session, line, emit) {
     return;
   }
   if (event.type === "result") {
+    closeOpenThinking(session, emit);
     addUsage(session.usage, event.usage);
-    const failed = event.is_error === true || event.subtype === "error";
+    const resultStr = typeof event.result === "string" ? event.result.trim() : "";
+    const apiErrorInResult = /^\[API Error:/i.test(resultStr);
+    const failed = event.is_error === true || event.subtype === "error" || apiErrorInResult;
+    if (!failed && resultStr) {
+      const last = session.live[session.live.length - 1];
+      if (!last || last.role !== "assistant") {
+        const text = appendAssistant(session, resultStr, true, false);
+        if (text) emit({ type: "assistant", text, fresh: true });
+      }
+    }
     session.status = failed ? "failed" : "idle";
     session.tool = "";
-    const message = failed ? clip(scrubJsonNoise(failureText(event.result) || failureText(event.error) || failureText(event.message)) || "没有返回具体原因", 1500) : "";
+    session.streamedAssistant = false;
+    const rawFailure = failureText(event.result) || failureText(event.error) || failureText(event.message);
+    const message = failed ? clip(redactSecret(scrubJsonNoise(rawFailure)) || "没有返回具体原因", 1500) : "";
     if (failed) {
       session.failReason = message;
       session.note = message.split("\n")[0].slice(0, 180);
@@ -1901,7 +2732,8 @@ function startTurn(chatId, cwd, text, res, modelId, mode) {
         rememberChat(chatId, session.cwd);
       }
     } else if (!session.cancelled && !ok) {
-      const reason = clip(scrubJsonNoise(failureText(message) || session.failReason || (session.turnResult && session.turnResult.message)) || "没有返回具体原因", 1500);
+      const rawReason = scrubJsonNoise(failureText(message) || session.failReason || (session.turnResult && session.turnResult.message));
+      const reason = clip(redactSecret(rawReason) || "没有返回具体原因", 1500);
       session.failReason = reason;
       session.note = reason.split("\n")[0].slice(0, 180);
       if (!session.turnResult) session.turnResult = { ok: false, message: reason };
@@ -1918,13 +2750,17 @@ function startTurn(chatId, cwd, text, res, modelId, mode) {
     });
     res.end();
   };
+  let retriedMissingResume = false;
   const launch = async (prompt) => {
-    await syncChatStoreMode(chatId, session.cwd, session.mode, true);
+    if (cleanProvider(session.provider) === "cursor") {
+      await syncChatStoreMode(chatId, session.cwd, session.mode, true);
+    }
     if (finished) return;
     if (session.cancelled) {
       finish(false, "已终止");
       return;
     }
+    const hadResumeId = Boolean(session.nativeSessionId);
     const child = runCli(chatId, session.cwd, prompt, session.modelId, session.mode);
     running.set(chatId, child);
     const decoder = new StringDecoder("utf8");
@@ -1956,19 +2792,36 @@ function startTurn(chatId, cwd, text, res, modelId, mode) {
         finish(false, "已终止");
         return;
       }
+      const combinedErr = `${errorText}\n${session.turnResult?.message || ""}`;
+      if (
+        cleanProvider(session.provider) === "qwen-code"
+        && hadResumeId
+        && !retriedMissingResume
+        && /No saved session found/i.test(combinedErr)
+      ) {
+        retriedMissingResume = true;
+        session.nativeSessionId = "";
+        session.status = "running";
+        session.turnResult = null;
+        session.failReason = "";
+        session.note = "";
+        rememberChat(chatId, session.cwd);
+        launch(prompt).catch((error) => finish(false, error instanceof Error ? error.message : String(error)));
+        return;
+      }
       if (session.turnResult && session.turnResult.ok === false && (!session.turnResult.message || session.turnResult.message === "没有返回具体原因")) {
-        const extra = scrubJsonNoise(errorText.trim());
+        const extra = redactSecret(scrubJsonNoise(errorText.trim()));
         if (extra) session.turnResult.message = clip(extra, 1500);
       }
       if (code && session.status !== "failed" && session.status !== "idle" && !(session.steers && session.steers.length)) {
-        finish(false, scrubJsonNoise(errorText.trim()) || `CLI 退出码 ${code}`);
+        finish(false, redactSecret(scrubJsonNoise(errorText.trim())) || `CLI 退出码 ${code}`);
         return;
       }
       finish(session.status !== "failed", session.turnResult && session.turnResult.ok === false ? session.turnResult.message || "" : "");
     });
     child.on("error", (error) => {
       if (running.get(chatId) !== child && running.get(chatId)) return;
-      finish(false, error.message);
+      finish(false, redactSecret(error.message));
     });
   };
   launch(text).catch((error) => finish(false, error instanceof Error ? error.message : String(error)));
@@ -2056,16 +2909,29 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/models") {
+      const provider = cleanProvider(url.searchParams.get("provider"));
+      if (provider === "qwen-code") {
+        sendJson(res, 200, { ok: true, provider, models: listQwenModels() });
+        return;
+      }
       try {
         const models = await listModels();
-        sendJson(res, 200, { ok: true, models });
+        sendJson(res, 200, { ok: true, provider: "cursor", models });
       } catch (error) {
-        sendJson(res, 500, { ok: false, message: error instanceof Error ? error.message : String(error), models: [] });
+        sendJson(res, 500, { ok: false, provider: "cursor", message: error instanceof Error ? error.message : String(error), models: [] });
       }
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/model") {
       const body = await readBody(req);
+      if (typeof body.defaultProvider === "string") {
+        const state = loadState();
+        saveState({ activeChatId: state.activeChatId, defaultProvider: cleanProvider(body.defaultProvider), chats: state.chats });
+        if (!body.chatId) {
+          sendJson(res, 200, { ok: true, defaultProvider: cleanProvider(body.defaultProvider) });
+          return;
+        }
+      }
       if (!chatIdPattern.test(body.chatId || "")) {
         sendJson(res, 400, { ok: false, message: "需要 chatId。" });
         return;
@@ -2077,13 +2943,34 @@ const server = http.createServer(async (req, res) => {
       }
       const session = sessionOf(body.chatId);
       session.cwd = session.cwd || known.cwd || "";
+      if (typeof body.provider === "string" && !running.has(body.chatId)) {
+        const nextProvider = cleanProvider(body.provider);
+        const state = loadState();
+        saveState({ activeChatId: state.activeChatId, defaultProvider: nextProvider, chats: state.chats });
+        const hasTurns = (session.usage?.turns || 0) > 0
+          || session.live.length > 0
+          || Boolean(findTranscript(body.chatId));
+        if (!hasTurns && session.provider !== nextProvider) {
+          session.provider = nextProvider;
+          session.model = "";
+          session.modelId = "";
+        }
+      }
       if (typeof body.modelId === "string") session.modelId = cleanModelId(body.modelId);
       if (typeof body.mode === "string") {
         session.mode = cleanMode(body.mode);
-        await syncChatStoreMode(body.chatId, session.cwd, session.mode);
+        if (cleanProvider(session.provider) === "cursor") {
+          await syncChatStoreMode(body.chatId, session.cwd, session.mode);
+        }
       }
       rememberChat(body.chatId, session.cwd);
-      sendJson(res, 200, { ok: true, chatId: body.chatId, modelId: session.modelId, mode: session.mode || "" });
+      sendJson(res, 200, {
+        ok: true,
+        chatId: body.chatId,
+        provider: cleanProvider(session.provider),
+        modelId: session.modelId,
+        mode: session.mode || "",
+      });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/proxy") {
@@ -2101,11 +2988,102 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/api-key") {
       const body = await readBody(req);
+      const provider = cleanProvider(body.provider);
+      if (provider === "qwen-code") {
+        const prev = configuredQwen();
+        const urlChecked = body.baseUrl !== undefined ? cleanBaseUrl(body.baseUrl) : { ok: true, baseUrl: prev.baseUrl };
+        if (!urlChecked.ok) {
+          sendJson(res, 400, { ok: false, message: urlChecked.message });
+          return;
+        }
+        const defaultModel = body.defaultModel !== undefined
+          ? (cleanModelId(body.defaultModel) || DEFAULT_QWEN_MODEL)
+          : prev.defaultModel;
+        if (body.clear === true) {
+          const state = loadState();
+          saveState({
+            activeChatId: state.activeChatId,
+            qwen: { apiKey: "", baseUrl: urlChecked.baseUrl, defaultModel, models: [] },
+            chats: state.chats,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            provider: "qwen-code",
+            hasApiKey: false,
+            baseUrl: urlChecked.baseUrl,
+            defaultModel,
+            models: listQwenModels(),
+          });
+          return;
+        }
+        const raw = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+        if (!raw) {
+          const state = loadState();
+          saveState({
+            activeChatId: state.activeChatId,
+            qwen: { apiKey: prev.apiKey, baseUrl: urlChecked.baseUrl, defaultModel, models: prev.models },
+            chats: state.chats,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            provider: "qwen-code",
+            savedConfigOnly: true,
+            hasApiKey: Boolean(prev.apiKey),
+            baseUrl: urlChecked.baseUrl,
+            defaultModel,
+            models: listQwenModels(),
+          });
+          return;
+        }
+        const checked = cleanApiKey(raw);
+        if (!checked.ok) {
+          sendJson(res, 400, { ok: false, message: checked.message });
+          return;
+        }
+        try {
+          const explicitBaseUrl = typeof body.baseUrl === "string"
+            && Boolean(body.baseUrl.trim())
+            && !BUILTIN_QWEN_BASE_URL_SET.has(urlChecked.baseUrl);
+          const verified = await verifyQwenApiKey({
+            apiKey: checked.apiKey,
+            baseUrl: urlChecked.baseUrl,
+            defaultModel,
+            explicitBaseUrl,
+          });
+          const resolvedBaseUrl = verified.baseUrl || urlChecked.baseUrl;
+          const resolvedDefaultModel = verified.defaultModel || defaultModel;
+          const state = loadState();
+          saveState({
+            activeChatId: state.activeChatId,
+            qwen: {
+              apiKey: checked.apiKey,
+              baseUrl: resolvedBaseUrl,
+              defaultModel: resolvedDefaultModel,
+              models: verified.models && verified.models.length ? verified.models : prev.models,
+            },
+            chats: state.chats,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            provider: "qwen-code",
+            hasApiKey: true,
+            baseUrl: resolvedBaseUrl,
+            defaultModel: resolvedDefaultModel,
+            models: listQwenModels(),
+          });
+        } catch (error) {
+          const detail = redactSecret(error instanceof Error ? error.message : String(error), checked.apiKey)
+            .split(/\r?\n/)[0]
+            .slice(0, 200);
+          sendJson(res, 400, { ok: false, message: `验证未通过，未替换原配置：${detail || "API Key 无效"}` });
+        }
+        return;
+      }
       if (body.clear === true) {
         const state = loadState();
         saveState({ activeChatId: state.activeChatId, apiKey: "", chats: state.chats });
         modelCache = { at: 0, models: null };
-        sendJson(res, 200, { ok: true, hasApiKey: false });
+        sendJson(res, 200, { ok: true, provider: "cursor", hasApiKey: false });
         return;
       }
       const raw = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
@@ -2123,7 +3101,7 @@ const server = http.createServer(async (req, res) => {
         const state = loadState();
         saveState({ activeChatId: state.activeChatId, apiKey: checked.apiKey, chats: state.chats });
         modelCache = { at: Date.now(), models };
-        sendJson(res, 200, { ok: true, hasApiKey: true, models });
+        sendJson(res, 200, { ok: true, provider: "cursor", hasApiKey: true, models });
       } catch (error) {
         const detail = redactSecret(error instanceof Error ? error.message : String(error), checked.apiKey)
           .split(/\r?\n/)[0]
@@ -2134,10 +3112,18 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/api/state") {
       const state = loadState();
+      const qwen = configuredQwen();
       sendJson(res, 200, {
         activeChatId: state.activeChatId,
+        defaultProvider: cleanProvider(state.defaultProvider),
         proxy: configuredProxy(),
         hasApiKey: Boolean(configuredApiKey()),
+        qwen: {
+          installed: Boolean(findQwenBin()),
+          hasApiKey: Boolean(qwen.apiKey),
+          baseUrl: qwen.baseUrl,
+          defaultModel: qwen.defaultModel,
+        },
         chats: state.chats.filter((item) => item && item.chatId).map(publicChat),
         runningChatIds: [...running.keys()],
       });
@@ -2220,12 +3206,18 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, message: "路径不是文件夹。" });
         return;
       }
+      const provider = cleanProvider(body.provider || loadState().defaultProvider);
+      const prevState = loadState();
+      if (prevState.defaultProvider !== provider) {
+        saveState({ activeChatId: prevState.activeChatId, defaultProvider: provider, chats: prevState.chats });
+      }
       const forceNew = Boolean(body.forceNew);
-      const existing = findChatsForCwd(cwd);
+      const existing = findChatsForCwd(cwd, provider);
       if (!forceNew && existing.length) {
         sendJson(res, 200, {
           ok: false,
           existing: true,
+          provider,
           cwd,
           chatId: existing[0].chatId,
           chats: existing.slice(0, 8),
@@ -2234,9 +3226,11 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       try {
-        const chatId = await createChatId();
+        const chatId = await createChatId(provider);
+        const session = sessionOf(chatId);
+        session.provider = provider;
         rememberChat(chatId, cwd);
-        sendJson(res, 200, { ok: true, chatId, cwd, created: true });
+        sendJson(res, 200, { ok: true, chatId, provider, cwd, created: true });
       } catch (error) {
         sendJson(res, 500, { ok: false, message: error instanceof Error ? error.message : String(error) });
       }
