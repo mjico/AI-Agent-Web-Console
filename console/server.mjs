@@ -1055,7 +1055,7 @@ function fetchModelList(overrideApiKey) {
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill();
-    }, 25000);
+    }, 60000);
     child.stdout.on("data", (chunk) => {
       out += chunk.toString("utf8");
     });
@@ -1116,21 +1116,38 @@ function createChatId(provider = "cursor") {
       : spawn(linuxAgentBin(), ["create-chat"], options);
     let out = "";
     let err = "";
+    let settled = false;
+    const idPattern = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    const settle = (error, chatId) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(chatId);
+    };
+    // The CLI prints the id right away but may keep running afterwards.
+    const takeId = () => {
+      const match = `${out}\n${err}`.match(idPattern);
+      if (!match) return;
+      settle(null, match[0]);
+      if (child.exitCode === null) child.kill();
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      settle(new Error(redactSecret(`${out}\n${err}`) || "create-chat 超时，请检查网络或代理设置"));
+    }, 60000);
     child.stdout.on("data", (chunk) => {
       out += chunk.toString("utf8");
+      takeId();
     });
     child.stderr.on("data", (chunk) => {
       err += chunk.toString("utf8");
+      takeId();
     });
-    child.on("error", reject);
+    child.on("error", (error) => settle(error));
     child.on("exit", (code) => {
-      const text = `${out}\n${err}`;
-      const match = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      if (match) {
-        resolve(match[0]);
-        return;
-      }
-      reject(new Error(text.trim() || `create-chat 退出码 ${code ?? "?"}`));
+      takeId();
+      settle(new Error(`${out}\n${err}`.trim() || `create-chat 退出码 ${code ?? "?"}`));
     });
   });
 }

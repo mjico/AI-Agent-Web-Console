@@ -3009,6 +3009,17 @@
       }
     }
 
+    function explainNoChat(text) {
+      restoreComposer(text);
+      const cwdBox = document.querySelector("#new-cwd");
+      const note = "还没有可用会话。请先在左侧填写工作目录并点「开启 Agent」，或在服务器上用 cursor-web 附着后再发送。";
+      setCreateNote(note, true);
+      setStatus("空闲", "ok");
+      if (syncLine) syncLine.textContent = note;
+      if (cwdBox && !cwdBox.value.trim()) cwdBox.focus();
+      else document.querySelector("#create-chat")?.focus();
+    }
+
     async function sendText(text, choiceId) {
       if (!text) return;
       if (state.switchingProviderPromise) {
@@ -3017,12 +3028,12 @@
       if (!state.running && !state.remoteRunning && (!state.chatId || state.chatProvider !== state.provider)) {
         const ready = await ensureChatForSelectedProvider();
         if (!ready) {
-          restoreComposer(text);
+          explainNoChat(text);
           return;
         }
       }
       if (!state.chatId) {
-        restoreComposer(text);
+        explainNoChat(text);
         return;
       }
       if (state.running || state.remoteRunning) {
