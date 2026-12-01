@@ -880,15 +880,17 @@ async function promptInitialPassword() {
   }
 }
 
-function rememberChat(chatId, cwd) {
+function rememberChat(chatId, cwd, options = {}) {
+  const touch = options.touch !== false;
   const session = sessionOf(chatId);
   session.cwd = cwd || session.cwd;
   const provider = cleanProvider(session.provider);
   session.provider = provider;
   const state = loadState();
+  const prevIndex = state.chats.findIndex((item) => item.chatId === chatId);
+  const prevItem = prevIndex >= 0 ? state.chats[prevIndex] : null;
   const now = new Date().toISOString();
-  const chats = state.chats.filter((item) => item.chatId !== chatId);
-  chats.unshift({
+  const record = {
     chatId,
     ...(provider !== "cursor" ? { provider } : {}),
     ...(session.nativeSessionId ? { nativeSessionId: session.nativeSessionId } : {}),
@@ -902,10 +904,19 @@ function rememberChat(chatId, cwd) {
     promptFailed: Boolean(session.promptFailed),
     promptUsers: Number(session.promptUsers) || 0,
     usage: session.usage,
-    updatedAt: now,
-  });
-  saveState({ activeChatId: chatId, chats: chats.slice(0, 40) });
-  if (session.cwd && provider === "cursor") rememberCwd(chatId, session.cwd);
+    updatedAt: !touch && prevItem?.updatedAt ? prevItem.updatedAt : now,
+  };
+  let chats;
+  if (!touch && prevIndex >= 0) {
+    chats = [...state.chats];
+    chats[prevIndex] = record;
+  } else {
+    chats = state.chats.filter((item) => item.chatId !== chatId);
+    chats.unshift(record);
+  }
+  const nextActiveChatId = touch ? chatId : (state.activeChatId || chatId);
+  saveState({ activeChatId: nextActiveChatId, chats: chats.slice(0, 40) });
+  if (touch && session.cwd && provider === "cursor") rememberCwd(chatId, session.cwd);
   return session;
 }
 
@@ -3324,7 +3335,7 @@ const server = http.createServer(async (req, res) => {
           await syncChatStoreMode(body.chatId, session.cwd, session.mode);
         }
       }
-      rememberChat(body.chatId, session.cwd);
+      rememberChat(body.chatId, session.cwd, { touch: false });
       sendJson(res, 200, {
         ok: true,
         chatId: body.chatId,
@@ -3515,7 +3526,7 @@ const server = http.createServer(async (req, res) => {
       const session = sessionOf(body.chatId);
       session.cwd = session.cwd || known.cwd || "";
       session.name = cleanName(body.name);
-      rememberChat(body.chatId, session.cwd);
+      rememberChat(body.chatId, session.cwd, { touch: false });
       sendJson(res, 200, { ok: true, chatId: body.chatId, name: session.name, preview: session.name ? "" : chatPreview(body.chatId) });
       return;
     }

@@ -469,6 +469,17 @@
       anchorHistory: false,
       historyLoading: false,
       groupOpen: {},
+      sessionSeq: 0,
+      providerSwitchSeq: 0,
+      switchingProviderPromise: null,
+      chatsList: [],
+      lastChatByCwdProvider: (() => {
+        try {
+          return JSON.parse(sessionStorage.getItem("webai.lastChatByCwdProvider") || "{}") || {};
+        } catch {
+          return {};
+        }
+      })(),
     };
     let pinningThread = false;
     const OTHER = "__other__";
@@ -1198,13 +1209,45 @@
       return body;
     }
 
+    function normCwdKey(cwd) {
+      return String(cwd || "").trim().replace(/[\\/]+$/g, "").replace(/\//g, "\\").toLowerCase();
+    }
+
+    function rememberProviderChat(cwd, provider, chatId) {
+      const cKey = normCwdKey(cwd);
+      if (!cKey || !chatId) return;
+      const pKey = provider === "qwen-code" ? "qwen-code" : "cursor";
+      state.lastChatByCwdProvider[cKey + "::" + pKey] = chatId;
+      try {
+        sessionStorage.setItem("webai.lastChatByCwdProvider", JSON.stringify(state.lastChatByCwdProvider));
+      } catch { /* ignore storage quota */ }
+    }
+
+    function preferredChatForProvider(cwd, provider) {
+      const cKey = normCwdKey(cwd);
+      if (!cKey) return "";
+      const pKey = provider === "qwen-code" ? "qwen-code" : "cursor";
+      const list = Array.isArray(state.chatsList) ? state.chatsList : [];
+      const matching = list.filter((item) => (
+        item && item.chatId
+        && normCwdKey(item.cwd) === cKey
+        && (item.provider === "qwen-code" ? "qwen-code" : "cursor") === pKey
+      ));
+      if (!matching.length) return "";
+      const remembered = state.lastChatByCwdProvider[cKey + "::" + pKey];
+      if (remembered && matching.some((item) => item.chatId === remembered)) return remembered;
+      return matching[0].chatId;
+    }
+
     function renderSnapshot(data) {
-      state.cwd = data.cwd || state.cwd;
-      state.name = data.name || state.name || "";
-      state.preview = data.preview || state.preview || "";
+      if (!data || (data.chatId && data.chatId !== state.chatId)) return;
+      if (typeof data.cwd === "string" && data.cwd) state.cwd = data.cwd;
+      state.name = data.name || "";
+      state.preview = data.preview || "";
       state.chatProvider = data.provider === "qwen-code" ? "qwen-code" : "cursor";
+      if (state.cwd && state.chatId) rememberProviderChat(state.cwd, state.chatProvider, state.chatId);
       if (!state.manualProvider) applyProviderUI(state.chatProvider);
-      meta.textContent = "[" + providerName(state.chatProvider) + "] " + (data.cwd || "未设置工作目录") + " · " + sessionLabel(data) + (data.model ? " · " + data.model : "");
+      meta.textContent = "[" + providerName(state.chatProvider) + "] " + (data.cwd || state.cwd || "未设置工作目录") + " · " + sessionLabel(data) + (data.model ? " · " + data.model : "");
       state.remoteRunning = Boolean(data.running);
       const statusText = data.status === "running" || data.running ? "处理中" : data.status === "failed" ? "失败" : "空闲";
       setStatus(statusText, data.status === "failed" ? "fail" : data.status === "running" || data.running ? "run" : "ok");
@@ -1219,6 +1262,7 @@
         : (data.messages || []).map((message) => ({ type: message.role, text: message.text, model: message.model || "" }));
       state.hasHistory = entries.some((entry) => entry.type === "user" || entry.type === "assistant" || entry.type === "tool");
       const viewKey = [
+        data.chatId || state.chatId || "",
         state.chatProvider,
         data.status,
         data.model || "",
@@ -1634,13 +1678,19 @@
       }
     }
 
-    let seenChatIds = null;
-
-    function followChat(chatId) {
+    function activateChat(chatId, reloadState = false) {
+      if (!chatId) return Promise.resolve();
+      const changed = state.chatId !== chatId;
+      if (changed && state.cwd && state.chatId) {
+        rememberProviderChat(state.cwd, state.chatProvider, state.chatId);
+      }
       state.chatId = chatId;
+      state.sessionSeq += 1;
+      if (changed) state.turnToken += 1;
       state.manualProvider = "";
       state.viewKey = "";
       state.pendingQuestion = "";
+      state.liveModel = "";
       state.inputHistory = [];
       state.historyCursor = -1;
       state.historyDraft = "";
@@ -1655,8 +1705,33 @@
       state.historyTurns = 30;
       state.anchorHistory = false;
       document.querySelector("#cancel").hidden = true;
+      const known = (state.chatsList || []).find((item) => item && item.chatId === chatId);
+      if (known) {
+        if (known.cwd) state.cwd = known.cwd;
+        state.name = known.name || "";
+        state.preview = known.preview || "";
+        state.chatProvider = known.provider === "qwen-code" ? "qwen-code" : "cursor";
+        applyProviderUI(state.chatProvider);
+        applyModelSelect(known.modelId || "");
+        applyModeSelect(known.mode || "");
+        rememberProviderChat(state.cwd, state.chatProvider, chatId);
+      } else if (changed) {
+        state.name = "";
+        state.preview = "";
+      }
+      if (changed) {
+        state.hasHistory = false;
+        thread.replaceChildren();
+        setPrompt("");
+      }
       history.replaceState(null, "", "/?chat=" + chatId);
-      refresh();
+      const snapPromise = refresh();
+      if (reloadState) loadState();
+      return snapPromise;
+    }
+
+    function followChat(chatId) {
+      return activateChat(chatId, false);
     }
 
     let pendingCreate = null;
@@ -1746,8 +1821,8 @@
         box.value = json.cwd || cwd;
         hideCreateChoice();
         setCreateNote("已继续 " + chatId.slice(0, 8));
-        followChat(chatId);
         await loadState();
+        await followChat(chatId);
       } catch (error) {
         setCreateNote(error.message || "附着失败。", true);
       } finally {
@@ -1798,8 +1873,8 @@
         box.value = json.cwd || cwd;
         hideCreateChoice();
         setCreateNote("已开启 " + json.chatId.slice(0, 8));
-        followChat(json.chatId);
         await loadState();
+        await followChat(json.chatId);
       } catch (error) {
         setCreateNote(error.message || "创建失败。", true);
       } finally {
@@ -2114,22 +2189,30 @@
       applyProxyState(json.proxy || "");
       applyApiKeyState(Boolean(json.hasApiKey), json.qwen);
       const chats = json.chats || [];
+      state.chatsList = chats;
       if (!state.chatId) {
-        state.chatId = json.activeChatId || "";
-        if (state.chatId) history.replaceState(null, "", "/?chat=" + state.chatId);
-        else if (!state.manualProvider && json.defaultProvider) applyProviderUI(json.defaultProvider);
-      } else if (seenChatIds && !state.running) {
-        const arrived = chats.find((chat) => chat.chatId && !seenChatIds.has(chat.chatId));
-        if (arrived && arrived.chatId !== state.chatId) followChat(arrived.chatId);
+        const initialId = json.activeChatId || (chats[0] && chats[0].chatId) || "";
+        if (initialId) {
+          await activateChat(initialId, false);
+        } else if (!state.manualProvider && json.defaultProvider) {
+          applyProviderUI(json.defaultProvider);
+        }
+      } else if (!state.running && chats.length > 0 && !chats.some((chat) => chat.chatId === state.chatId)) {
+        const fallbackId = (json.activeChatId && chats.some((chat) => chat.chatId === json.activeChatId))
+          ? json.activeChatId
+          : chats[0].chatId;
+        if (fallbackId && fallbackId !== state.chatId) {
+          await activateChat(fallbackId, false);
+        }
       }
       const current = chats.find((chat) => chat.chatId === state.chatId);
       if (current) {
         state.chatProvider = current.provider === "qwen-code" ? "qwen-code" : "cursor";
+        if (current.cwd) rememberProviderChat(current.cwd, state.chatProvider, current.chatId);
         if (!state.manualProvider) applyProviderUI(state.chatProvider);
         if (state.provider === state.chatProvider) applyModelSelect(current.modelId || "");
         applyModeSelect(current.mode || "");
       }
-      seenChatIds = new Set(chats.map((chat) => chat.chatId));
       const runningIds = json.runningChatIds || [];
       for (const id of Object.keys(state.handed)) {
         if (!runningIds.includes(id) && !(id === state.chatId && state.running) && state.handed[id]?.length) {
@@ -2176,27 +2259,7 @@
     }
 
     function selectChat(chatId) {
-      state.chatId = chatId;
-      state.manualProvider = "";
-      state.viewKey = "";
-      state.pendingQuestion = "";
-      state.inputHistory = [];
-      state.historyCursor = -1;
-      state.historyDraft = "";
-      state.choice = null;
-      state.dismissedChoiceId = "";
-      renderChoices();
-      renderQueue();
-      state.steps = [];
-      state.selectedStep = 0;
-      state.running = false;
-      state.stickToBottom = true;
-      state.historyTurns = 30;
-      state.anchorHistory = false;
-      document.querySelector("#cancel").hidden = true;
-      history.replaceState(null, "", "/?chat=" + chatId);
-      refresh();
-      loadState();
+      return activateChat(chatId, true);
     }
 
     async function loadOlderHistory() {
@@ -2392,11 +2455,15 @@
     }
 
     async function refresh() {
-      if (!state.chatId) return;
+      const targetChat = state.chatId;
+      if (!targetChat) return;
+      const seq = state.sessionSeq;
       try {
-        const response = await fetch("/api/session/" + state.chatId + "?turns=" + (state.historyTurns || 30));
+        const response = await fetch("/api/session/" + encodeURIComponent(targetChat) + "?turns=" + (state.historyTurns || 30));
         if (!response.ok) return;
-        renderSnapshot(await response.json());
+        const data = await response.json();
+        if (state.chatId !== targetChat || state.sessionSeq !== seq) return;
+        renderSnapshot(data);
       } catch {
         return;
       }
@@ -2702,9 +2769,10 @@
       return text;
     }
 
-    async function ensureChatForSelectedProvider() {
-      const targetProvider = state.provider || "cursor";
-      if (state.chatId && state.chatProvider === targetProvider) return true;
+    async function switchToProviderSession(nextProvider) {
+      const targetProvider = nextProvider === "qwen-code" ? "qwen-code" : "cursor";
+      const switchSeq = ++state.providerSwitchSeq;
+      if (state.chatId && state.chatProvider === targetProvider && !state.manualProvider) return true;
       if (state.chatId && !state.hasHistory && !state.running && !state.remoteRunning) {
         const res = await fetch("/api/model", {
           method: "POST",
@@ -2712,49 +2780,103 @@
           body: JSON.stringify({ chatId: state.chatId, provider: targetProvider }),
         }).catch(() => null);
         const json = res ? await res.json().catch(() => null) : null;
+        if (switchSeq !== state.providerSwitchSeq) return false;
         if (json && json.ok && json.provider === targetProvider) {
           state.chatProvider = targetProvider;
           state.manualProvider = "";
+          if (state.cwd) rememberProviderChat(state.cwd, targetProvider, state.chatId);
+          await loadState();
+          await refresh();
           return true;
         }
       }
+      if (state.cwd && state.chatId) {
+        rememberProviderChat(state.cwd, state.chatProvider, state.chatId);
+      }
+      await fetch("/api/model", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ defaultProvider: targetProvider }),
+      }).catch(() => null);
+      if (switchSeq !== state.providerSwitchSeq) return false;
       const cwd = state.cwd || document.querySelector("#new-cwd")?.value.trim() || "";
       if (!cwd) return Boolean(state.chatId);
+      const preferred = preferredChatForProvider(cwd, targetProvider);
+      if (preferred) {
+        await fetch("/api/attach", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chatId: preferred, cwd }),
+        }).catch(() => null);
+        if (switchSeq !== state.providerSwitchSeq) return false;
+        state.chatProvider = targetProvider;
+        state.manualProvider = "";
+        await activateChat(preferred, false);
+        await loadState();
+        return true;
+      }
       const res = await fetch("/api/create", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ cwd, provider: targetProvider, forceNew: false }),
       }).catch(() => null);
       const json = res ? await res.json().catch(() => null) : null;
-      if (!json) return false;
+      if (!json || switchSeq !== state.providerSwitchSeq) return false;
       if (json.existing && json.chatId) {
+        const chosen = preferredChatForProvider(cwd, targetProvider) || json.chatId;
         await fetch("/api/attach", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chatId: json.chatId, cwd }),
+          body: JSON.stringify({ chatId: chosen, cwd }),
         }).catch(() => null);
+        if (switchSeq !== state.providerSwitchSeq) return false;
         state.chatProvider = targetProvider;
         state.manualProvider = "";
-        followChat(json.chatId);
+        await activateChat(chosen, false);
         await loadState();
         return true;
       }
       if (json.ok && json.chatId) {
         state.chatProvider = targetProvider;
         state.manualProvider = "";
-        followChat(json.chatId);
+        await activateChat(json.chatId, false);
         await loadState();
         return true;
       }
       return false;
     }
 
+    async function ensureChatForSelectedProvider() {
+      if (state.switchingProviderPromise) {
+        await state.switchingProviderPromise;
+      }
+      const targetProvider = state.provider || "cursor";
+      if (state.chatId && state.chatProvider === targetProvider) return true;
+      const run = switchToProviderSession(targetProvider);
+      state.switchingProviderPromise = run;
+      try {
+        return await run;
+      } finally {
+        if (state.switchingProviderPromise === run) state.switchingProviderPromise = null;
+      }
+    }
+
     async function sendText(text, choiceId) {
       if (!text) return;
-      if (!state.running && !state.remoteRunning && (!state.chatId || state.chatProvider !== state.provider)) {
-        await ensureChatForSelectedProvider();
+      if (state.switchingProviderPromise) {
+        await state.switchingProviderPromise;
       }
-      if (!state.chatId) return;
+      if (!state.running && !state.remoteRunning && (!state.chatId || state.chatProvider !== state.provider)) {
+        const ready = await ensureChatForSelectedProvider();
+        if (!ready) {
+          restoreComposer(text);
+          return;
+        }
+      }
+      if (!state.chatId) {
+        restoreComposer(text);
+        return;
+      }
       if (state.running || state.remoteRunning) {
         enqueue(text, choiceId);
         flushQueueToServer();
@@ -2762,6 +2884,7 @@
       }
       const token = ++state.turnToken;
       const sentChat = state.chatId;
+      const sentCwd = state.cwd;
       rememberInput(text);
       state.running = true;
       state.liveModel = "";
@@ -2775,9 +2898,9 @@
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            chatId: state.chatId,
+            chatId: sentChat,
             text,
-            cwd: state.cwd,
+            cwd: sentCwd,
             modelId: document.querySelector("#model").value,
             mode: document.querySelector("#mode").value,
           }),
@@ -2873,9 +2996,11 @@
         const tail = pullJsonValues(buffer);
         for (const item of tail.values) applyEvent(item);
       } catch (error) {
-        addBubble("失败", failureText(error.message), "fail");
-        setStatus("失败", "fail");
-        restoreComposer(text);
+        if (token === state.turnToken && state.chatId === sentChat) {
+          addBubble("失败", failureText(error.message), "fail");
+          setStatus("失败", "fail");
+          restoreComposer(text);
+        }
       } finally {
         if (token !== state.turnToken) return;
         if (state.chatId === sentChat) state.running = false;
@@ -2914,25 +3039,12 @@
       state.modelId = "";
       applyProviderUI(next);
       document.querySelector("#apikey-note").textContent = "";
-      if (state.chatId && !state.hasHistory && !state.running && !state.remoteRunning) {
-        const res = await fetch("/api/model", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chatId: state.chatId, provider: next }),
-        }).catch(() => null);
-        const json = res ? await res.json().catch(() => null) : null;
-        if (json && json.ok && json.provider === next) {
-          state.chatProvider = next;
-          state.manualProvider = "";
-          await loadState();
-          await refresh();
-        }
-      } else {
-        fetch("/api/model", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ defaultProvider: next }),
-        }).catch(() => null);
+      const run = switchToProviderSession(next);
+      state.switchingProviderPromise = run;
+      try {
+        await run;
+      } finally {
+        if (state.switchingProviderPromise === run) state.switchingProviderPromise = null;
       }
     });
     document.querySelector("#model").addEventListener("change", (event) => {

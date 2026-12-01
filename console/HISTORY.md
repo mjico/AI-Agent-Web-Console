@@ -2,9 +2,13 @@
 
 ## 2026-12-01
 
+- **修复切换服务（`Cursor` / `Qwen Code`）后会话串台与旧测试会话乱跳问题**：
+  - 工具栏切换「服务」时立即切到当前目录对应服务的会话（优先回到本页在该目录该服务下最近查看的那条，没有则立即新建），切换瞬间清空旧视图并刷新头部与左侧高亮，不再保留上一条会话画面等到点发送时才暗中跳转。
+  - 发送消息前先等待正在进行的服务切换完成，再锁定 `sentChat` / `sentCwd`；为 `refresh()` 与 `renderSnapshot()` 增加 `sessionSeq` 与 `chatId` 一致性校验，杜绝异步快照乱序返回覆盖当前会话界面或串写会话标题。
+  - 移除轮询 `loadState()` 里只要服务端出现新会话就强行把已打开页面跳走的 `seenChatIds` 劫持逻辑；当 URL 指向已被移除的会话时自动切回有效会话；服务端 `/api/model` 与 `/api/rename` 原地更新记录，不再篡改会话最近活跃顺序与全局 `activeChatId`。
 - **对话气泡与回合小结显示具体处理模型**：
   - 每条模型回复气泡头部在 `Cursor` / `Qwen Code` 旁展示具体模型徽章（`.model-tag`），回合结束提示与监控结果步同步标注本轮实际使用的模型，模型下拉框「默认」项直接标明对应默认模型。
-  - **Cursor 选「默认」或「Auto」均精确到具体模型**：「默认」直接取 `system.init` 返回的实际模型；「Auto / Auto Balance」及历史轮次从流式 `> Auto routed to ...` 横幅（展示时自动剥离）以及 `~/.cursor/chats/.../store.db` 的 `meta.latestRootBlobId`、`blobs` 系统提示（`powered by ...`）与 protobuf 路由字段实时解析真实调度模型，显示为 `Auto → Grok 4.7`、`Auto Balance → Cursor Grok 4.5` 等，并持久化每轮 `turnModels`。
+  - **Cursor 选「默认」或「Auto」均精确到具体模型**：「默认」直接取 `system.init` 返回的实际模型；「Auto / Auto Balance」及历史轮次从流式 `> Auto routed to ...` 横幅（展示时自动剥离，避免与正文重复拼接）以及 `~/.cursor/chats/.../store.db` 的 `meta.latestRootBlobId`、`blobs` 系统提示（`powered by ...`）与 protobuf 路由字段实时解析真实调度模型，显示为 `Auto → Composer`、`Auto Balance → Claude Haiku 5.5`、`Auto Balance → Grok 4.7` 等，并持久化每轮 `turnModels`。
   - **Qwen Code 每轮模型归属**：默认模型设为具体模型 `qwen3.8-max`（过滤生图/音视频非对话模型），从流式事件与 `.jsonl` 逐条读取 `message.model`；若主动选百炼 `auto`（百炼云端网关对客户端屏蔽后端路由 ID，仅返回 `"auto"`），明确标注为 `auto（百炼云端路由）`。
 
 ## 2026-11-30
