@@ -266,6 +266,41 @@
     .create-choice[hidden] { display: none; }
     .create-choice .actions-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     .create-choice .meta { margin: 0; color: var(--muted); font-size: 12px; }
+    .dir-browser {
+      position: fixed; inset: 0; z-index: 20; display: grid; place-items: center;
+      background: rgba(28, 25, 21, 0.35); padding: 18px;
+    }
+    .dir-browser[hidden] { display: none; }
+    .dir-browser .panel {
+      width: min(560px, 100%); max-height: min(72vh, 640px); display: grid;
+      grid-template-rows: auto auto 1fr auto; gap: 10px; padding: 14px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+      box-shadow: 0 12px 40px rgba(28, 25, 21, 0.18);
+    }
+    .dir-browser h2 { margin: 0; font-size: 16px; }
+    .dir-browser .path {
+      margin: 0; padding: 8px 10px; border-radius: 8px; background: #f7f3ec;
+      border: 1px solid var(--line); font: 13px/1.4 Consolas, "Cascadia Mono", monospace;
+      word-break: break-all;
+    }
+    .dir-browser .nav { display: flex; flex-wrap: wrap; gap: 6px; }
+    .dir-browser .nav button, .dir-browser .foot button {
+      background: transparent; color: var(--ink); border: 1px solid var(--line); padding: 6px 10px;
+    }
+    .dir-browser .foot { display: flex; justify-content: flex-end; gap: 8px; }
+    .dir-browser .foot .primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .dir-browser .list {
+      list-style: none; margin: 0; padding: 0; overflow: auto; min-height: 180px;
+      border: 1px solid var(--line); border-radius: 8px; background: #fff;
+    }
+    .dir-browser .list button {
+      width: 100%; text-align: left; background: transparent; color: var(--ink);
+      border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 8px 10px;
+    }
+    .dir-browser .list li:last-child button { border-bottom: 0; }
+    .dir-browser .list button:hover, .dir-browser .list button.active { background: #f7f3ec; }
+    .dir-browser .empty, .dir-browser .error { margin: 0; padding: 12px; color: var(--muted); font-size: 13px; }
+    .dir-browser .error { color: var(--fail); }
     .composer { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 12px 18px 18px; }
     .model-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .model-row label { margin: 0; }
@@ -337,6 +372,22 @@
           </div>
         </div>
         <p id="create-note" class="note hint"></p>
+      </div>
+      <div id="dir-browser" class="dir-browser" hidden>
+        <div class="panel" role="dialog" aria-modal="true" aria-labelledby="dir-browser-title">
+          <h2 id="dir-browser-title">选择工作目录</h2>
+          <p id="dir-browser-path" class="path"></p>
+          <div class="nav">
+            <button type="button" id="dir-up">上级</button>
+            <button type="button" id="dir-home">主目录</button>
+            <button type="button" id="dir-root">根目录</button>
+          </div>
+          <ul id="dir-browser-list" class="list"></ul>
+          <div class="foot">
+            <button type="button" id="dir-cancel">取消</button>
+            <button type="button" id="dir-choose" class="primary">选择此目录</button>
+          </div>
+        </div>
       </div>
       <label class="with-hint">附着过的会话<span class="hint-icon" tabindex="0" data-tip="同目录会折叠。移除只是离开网页列表，本地对话记录仍保留，以后还能再附着。">?</span></label>
       <ul id="sessions" class="sessions"></ul>
@@ -1763,6 +1814,99 @@
       panel.hidden = false;
     }
 
+    const dirBrowser = {
+      cwd: "",
+      home: "",
+      root: "",
+      parent: "",
+      open: false,
+    };
+
+    function closeDirBrowser() {
+      dirBrowser.open = false;
+      const panel = document.querySelector("#dir-browser");
+      if (panel) panel.hidden = true;
+    }
+
+    async function loadDirBrowser(target) {
+      const list = document.querySelector("#dir-browser-list");
+      const pathLine = document.querySelector("#dir-browser-path");
+      const up = document.querySelector("#dir-up");
+      const home = document.querySelector("#dir-home");
+      const root = document.querySelector("#dir-root");
+      list.replaceChildren();
+      pathLine.textContent = "正在读取…";
+      up.disabled = true;
+      home.disabled = true;
+      root.disabled = true;
+      try {
+        const response = await fetch("/api/list-dir", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ cwd: target || "" }),
+        });
+        const json = await response.json();
+        if (!response.ok || !json.ok) {
+          pathLine.textContent = json.cwd || target || "";
+          const note = document.createElement("p");
+          note.className = "error";
+          note.textContent = json.message || "无法读取这个目录。";
+          list.append(note);
+          dirBrowser.cwd = json.cwd || target || "";
+          dirBrowser.parent = "";
+          return;
+        }
+        dirBrowser.cwd = json.cwd || "";
+        dirBrowser.parent = json.parent || "";
+        dirBrowser.home = json.home || dirBrowser.home || "";
+        dirBrowser.root = json.root || dirBrowser.root || "/";
+        pathLine.textContent = dirBrowser.cwd;
+        up.disabled = !dirBrowser.parent;
+        home.disabled = !dirBrowser.home;
+        root.disabled = !dirBrowser.root || dirBrowser.root === dirBrowser.cwd;
+        const entries = Array.isArray(json.entries) ? json.entries : [];
+        if (!entries.length) {
+          const note = document.createElement("p");
+          note.className = "empty";
+          note.textContent = "这个目录下没有子文件夹。";
+          list.append(note);
+          return;
+        }
+        for (const entry of entries) {
+          const item = document.createElement("li");
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = entry.name + "/";
+          button.title = entry.path;
+          button.addEventListener("click", () => loadDirBrowser(entry.path));
+          item.append(button);
+          list.append(item);
+        }
+      } catch (error) {
+        pathLine.textContent = target || "";
+        const note = document.createElement("p");
+        note.className = "error";
+        note.textContent = error.message || "无法读取这个目录。";
+        list.append(note);
+      }
+    }
+
+    async function openDirBrowser(start) {
+      dirBrowser.open = true;
+      document.querySelector("#dir-browser").hidden = false;
+      setCreateNote("在页面里选择服务器上的目录。");
+      await loadDirBrowser(start || "");
+    }
+
+    function chooseDirBrowser() {
+      const box = document.querySelector("#new-cwd");
+      if (!dirBrowser.cwd) return;
+      box.value = dirBrowser.cwd;
+      closeDirBrowser();
+      hideCreateChoice();
+      setCreateNote("");
+    }
+
     async function pickCwd() {
       const box = document.querySelector("#new-cwd");
       const pick = document.querySelector("#pick-cwd");
@@ -1776,6 +1920,10 @@
           body: JSON.stringify({ cwd: box.value.trim() || state.cwd || "" }),
         });
         const json = await response.json();
+        if (json.mode === "web") {
+          await openDirBrowser(json.cwd || box.value.trim() || state.cwd || "");
+          return;
+        }
         if (json.cancelled) {
           setCreateNote("");
           return;
@@ -3021,6 +3169,34 @@
     });
     document.querySelector("#cancel").addEventListener("click", () => cancelTurn());
     document.querySelector("#pick-cwd").addEventListener("click", () => pickCwd());
+    document.querySelector("#dir-up").addEventListener("click", () => {
+      if (dirBrowser.parent) loadDirBrowser(dirBrowser.parent);
+    });
+    document.querySelector("#dir-home").addEventListener("click", () => {
+      if (dirBrowser.home) loadDirBrowser(dirBrowser.home);
+    });
+    document.querySelector("#dir-root").addEventListener("click", () => {
+      if (dirBrowser.root) loadDirBrowser(dirBrowser.root);
+    });
+    document.querySelector("#dir-cancel").addEventListener("click", () => {
+      closeDirBrowser();
+      setCreateNote("");
+    });
+    document.querySelector("#dir-choose").addEventListener("click", () => chooseDirBrowser());
+    document.querySelector("#dir-browser").addEventListener("click", (event) => {
+      if (event.target === event.currentTarget) {
+        closeDirBrowser();
+        setCreateNote("");
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!dirBrowser.open) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeDirBrowser();
+        setCreateNote("");
+      }
+    });
     document.querySelector("#create-chat").addEventListener("click", () => createChatFromPage(false));
     document.querySelector("#reuse-chat").addEventListener("click", () => reuseExistingChat());
     document.querySelector("#force-new-chat").addEventListener("click", () => createChatFromPage(true));

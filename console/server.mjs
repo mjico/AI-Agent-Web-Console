@@ -1137,16 +1137,74 @@ function createChatId(provider = "cursor") {
 
 let folderPicker = null;
 
-function pickFolder(startDir) {
-  const initial = startDir && fs.existsSync(startDir) ? path.resolve(startDir) : homeDir() || root;
-  if (process.platform === "win32") {
-    if (folderPicker && !folderPicker.killed) {
-      try { folderPicker.kill(); } catch { /* the previous dialog is already gone */ }
+function resolveBrowsableDir(startDir) {
+  const candidates = [
+    typeof startDir === "string" && startDir.trim() ? path.resolve(startDir.trim()) : "",
+    homeDir() || "",
+    root,
+    path.parse(process.cwd()).root || "/",
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) return candidate;
+    } catch {
+      /* try next */
     }
-    const stamp = `${process.pid}-${Date.now()}`;
-    const outFile = path.join(os.tmpdir(), `webai-pick-${stamp}.txt`);
-    const scriptFile = path.join(os.tmpdir(), `webai-pick-${stamp}.ps1`);
-    const script = `
+  }
+  return path.resolve(".");
+}
+
+function listDirectory(startDir) {
+  const cwd = resolveBrowsableDir(startDir);
+  let names = [];
+  try {
+    names = fs.readdirSync(cwd);
+  } catch (error) {
+    const err = new Error(error instanceof Error ? error.message : "无法读取这个目录。");
+    err.code = "READ_DIR";
+    err.cwd = cwd;
+    throw err;
+  }
+  const parent = path.dirname(cwd);
+  const entries = [];
+  for (const name of names) {
+    if (!name || name === "." || name === "..") continue;
+    const full = path.join(cwd, name);
+    let stat;
+    try {
+      stat = fs.statSync(full);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory()) continue;
+    entries.push({ name, path: full });
+    if (entries.length >= 500) break;
+  }
+  entries.sort((left, right) => left.name.localeCompare(right.name, "zh-CN", { sensitivity: "base" }));
+  return {
+    cwd,
+    parent: parent !== cwd ? parent : "",
+    home: homeDir() || "",
+    root: path.parse(cwd).root || "/",
+    entries,
+  };
+}
+
+function pickFolder(startDir) {
+  const initial = resolveBrowsableDir(startDir);
+  // Linux/macOS console is often opened from another machine. Native dialogs
+  // (zenity/kdialog) open on the server display and hang the browser request.
+  // Always use the in-page directory browser there.
+  if (process.platform !== "win32") {
+    return Promise.resolve({ mode: "web", cwd: initial });
+  }
+  if (folderPicker && !folderPicker.killed) {
+    try { folderPicker.kill(); } catch { /* the previous dialog is already gone */ }
+  }
+  const stamp = `${process.pid}-${Date.now()}`;
+  const outFile = path.join(os.tmpdir(), `webai-pick-${stamp}.txt`);
+  const scriptFile = path.join(os.tmpdir(), `webai-pick-${stamp}.ps1`);
+  const script = `
 $ErrorActionPreference = "Stop"
 $outFile = $args[0]
 $initial = $args[1]
@@ -1176,50 +1234,28 @@ try {
   exit 1
 }
 `;
-    fs.writeFileSync(scriptFile, `\uFEFF${script}`, "utf8");
-    return new Promise((resolve, reject) => {
-      const child = spawn(
-        path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-WindowStyle", "Hidden", "-File", scriptFile, outFile, initial],
-        { windowsHide: false, stdio: "ignore" },
-      );
-      folderPicker = child;
-      const finish = (error, picked) => {
-        if (folderPicker === child) folderPicker = null;
-        try { fs.unlinkSync(outFile); } catch { /* already removed */ }
-        try { fs.unlinkSync(scriptFile); } catch { /* already removed */ }
-        if (error) reject(error);
-        else resolve(picked);
-      };
-      child.on("error", (error) => finish(error));
-      child.on("exit", () => {
-        let text = "";
-        try { text = fs.readFileSync(outFile, "utf8").replace(/^\uFEFF/, "").trim(); } catch { /* cancelled before a path was written */ }
-        if (text.startsWith("ERROR:")) finish(new Error(text.slice(6).trim() || "无法打开文件夹选择。"));
-        else finish(null, text);
-      });
-    });
-  }
-  return new Promise((resolve) => {
-    const tryZenity = () => spawn("zenity", ["--file-selection", "--directory", "--title=选择 Agent 工作目录", `--filename=${initial}${path.sep}`], { windowsHide: true });
-    const tryKdialog = () => spawn("kdialog", ["--getexistingdirectory", initial, "--title", "选择 Agent 工作目录"], { windowsHide: true });
-    const run = (child, next) => {
-      let out = "";
-      child.stdout.on("data", (chunk) => {
-        out += chunk.toString("utf8");
-      });
-      child.on("error", () => {
-        if (next) next();
-        else resolve("");
-      });
-      child.on("exit", (code) => {
-        const text = out.trim();
-        if (code === 0 && text) resolve(text);
-        else if (next) next();
-        else resolve("");
-      });
+  fs.writeFileSync(scriptFile, `\uFEFF${script}`, "utf8");
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-WindowStyle", "Hidden", "-File", scriptFile, outFile, initial],
+      { windowsHide: false, stdio: "ignore" },
+    );
+    folderPicker = child;
+    const finish = (error, picked) => {
+      if (folderPicker === child) folderPicker = null;
+      try { fs.unlinkSync(outFile); } catch { /* already removed */ }
+      try { fs.unlinkSync(scriptFile); } catch { /* already removed */ }
+      if (error) reject(error);
+      else resolve(picked);
     };
-    run(tryZenity(), () => run(tryKdialog(), null));
+    child.on("error", (error) => finish(error));
+    child.on("exit", () => {
+      let text = "";
+      try { text = fs.readFileSync(outFile, "utf8").replace(/^\uFEFF/, "").trim(); } catch { /* cancelled before a path was written */ }
+      if (text.startsWith("ERROR:")) finish(new Error(text.slice(6).trim() || "无法打开文件夹选择。"));
+      else finish(null, text);
+    });
   });
 }
 
@@ -3544,16 +3580,34 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, result);
       return;
     }
+    if (req.method === "POST" && url.pathname === "/api/list-dir") {
+      const body = await readBody(req);
+      const start = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : "";
+      try {
+        sendJson(res, 200, { ok: true, ...listDirectory(start) });
+      } catch (error) {
+        sendJson(res, 400, {
+          ok: false,
+          cwd: error && error.cwd ? error.cwd : resolveBrowsableDir(start),
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return;
+    }
     if (req.method === "POST" && url.pathname === "/api/pick-folder") {
       const body = await readBody(req);
       const start = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : "";
       try {
         const picked = await pickFolder(start);
+        if (picked && typeof picked === "object" && picked.mode === "web") {
+          sendJson(res, 200, { ok: true, mode: "web", cwd: picked.cwd });
+          return;
+        }
         if (!picked) {
           sendJson(res, 200, { ok: false, cancelled: true, message: "没有选择文件夹。" });
           return;
         }
-        sendJson(res, 200, { ok: true, cwd: path.resolve(picked) });
+        sendJson(res, 200, { ok: true, cwd: path.resolve(String(picked)) });
       } catch (error) {
         sendJson(res, 500, { ok: false, message: error instanceof Error ? error.message : String(error) });
       }
