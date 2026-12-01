@@ -62,11 +62,10 @@ function emptyUsage() {
 
 const LEGACY_DEFAULT_QWEN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1";
 const DEFAULT_QWEN_BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
-const DEFAULT_QWEN_MODEL = "auto";
+const DEFAULT_QWEN_MODEL = "qwen3.8-max";
 const BUILTIN_QWEN_MODELS = [
-  { id: "auto", name: "Token Plan auto" },
-  { id: "qwen4-max", name: "Qwen4 Max" },
   { id: "qwen3.8-max", name: "Qwen3.8 Max" },
+  { id: "qwen4-max", name: "Qwen4 Max" },
   { id: "qwen3.8-flash", name: "Qwen3.8 Flash" },
   { id: "qwen3.7-max", name: "Qwen3.7 Max" },
   { id: "qwen3.7-plus", name: "Qwen3.7 Plus" },
@@ -80,6 +79,7 @@ const BUILTIN_QWEN_MODELS = [
   { id: "glm-5", name: "GLM-5" },
   { id: "kimi-k2.5", name: "Kimi K2.5" },
   { id: "MiniMax-M2.5", name: "MiniMax M2.5" },
+  { id: "auto", name: "Token Plan auto（云端自动路由）" },
 ];
 const AUTO_DISCOVER_QWEN_BASE_URLS = [
   "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
@@ -197,20 +197,31 @@ function configuredQwen() {
   return loadState().qwen;
 }
 
+function isNonChatMediaModel(id) {
+  return /(?:^wan\d|image|video|audio|tts|asr|realtime|^happyhorse)/i.test(String(id || ""));
+}
+
 function listQwenModels() {
   const qwen = configuredQwen();
   const defaultId = qwen.defaultModel || DEFAULT_QWEN_MODEL;
   const seen = new Set();
   const list = [];
+  const builtinNames = new Map(BUILTIN_QWEN_MODELS.map((item) => [item.id, item.name]));
   const add = (id, name) => {
     const clean = cleanModelId(id);
-    if (!clean || seen.has(clean)) return;
+    if (!clean || seen.has(clean) || isNonChatMediaModel(clean)) return;
     seen.add(clean);
-    list.push({ id: clean, name: name || clean, isDefault: clean === defaultId });
+    list.push({ id: clean, name: builtinNames.get(clean) || name || clean, isDefault: clean === defaultId });
   };
-  const builtinDefault = BUILTIN_QWEN_MODELS.find((item) => item.id === defaultId);
-  add(defaultId, builtinDefault ? builtinDefault.name : defaultId);
-  for (const item of qwen.models || []) add(item.id, item.name || item.id);
+  add(defaultId, builtinNames.get(defaultId) || defaultId);
+  const discovered = (qwen.models || []).filter((item) => item && !isNonChatMediaModel(item.id));
+  if (discovered.length > 0) {
+    for (const item of discovered) add(item.id, item.name || item.id);
+    if (/token-plan\./i.test(qwen.baseUrl || "")) {
+      add("auto", builtinNames.get("auto"));
+      return list;
+    }
+  }
   for (const item of BUILTIN_QWEN_MODELS) add(item.id, item.name);
   return list;
 }
@@ -651,6 +662,17 @@ async function verifyQwenApiKey({ apiKey, baseUrl, defaultModel, explicitBaseUrl
   throw new Error(redactSecret(detail, apiKey) || "接口验证失败");
 }
 
+function normalizeTurnModels(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => item && typeof item === "object" && typeof item.model === "string" && item.model.trim())
+    .map((item) => ({
+      prompt: typeof item.prompt === "string" ? item.prompt.slice(0, 240) : "",
+      model: item.model.trim().slice(0, 120),
+    }))
+    .slice(-120);
+}
+
 function sessionOf(chatId) {
   let session = sessions.get(chatId);
   if (!session) {
@@ -664,6 +686,7 @@ function sessionOf(chatId) {
       model: saved?.model || "",
       modelId: saved?.modelId || "",
       mode: cleanMode(saved?.mode),
+      turnModels: normalizeTurnModels(saved?.turnModels),
       pendingPrompt: saved?.pendingPrompt || "",
       promptFailed: Boolean(saved?.promptFailed),
       promptUsers: Number(saved?.promptUsers) || 0,
@@ -874,6 +897,7 @@ function rememberChat(chatId, cwd) {
     model: session.model,
     modelId: session.modelId || "",
     mode: session.mode || "",
+    ...(Array.isArray(session.turnModels) && session.turnModels.length ? { turnModels: normalizeTurnModels(session.turnModels) } : {}),
     pendingPrompt: session.pendingPrompt || "",
     promptFailed: Boolean(session.promptFailed),
     promptUsers: Number(session.promptUsers) || 0,
@@ -1586,8 +1610,34 @@ function parseTranscript(chatId) {
   const file = findTranscript(chatId);
   if (!file) return { found: false, messages: [], tools: [], status: "", omitted: 0 };
   const stat = fs.statSync(file);
+  const saved = loadState().chats.find((item) => item.chatId === chatId);
+  const mem = sessions.get(chatId);
+  const provider = chatProviderOf(chatId);
+  const cwd = mem?.cwd || saved?.cwd || "";
+  const storeInfo = provider === "cursor" ? readCursorStoreModels(chatId, cwd) : null;
+  const turnModelsList = normalizeTurnModels(mem?.turnModels?.length ? mem.turnModels : saved?.turnModels);
+  const fallbackRawModel = String(mem?.model || saved?.model || "").trim();
+  const fallbackAutoPrefix = provider === "cursor" && (
+    /^auto$/i.test(mem?.modelId || saved?.modelId || "") || /^auto\b/i.test(fallbackRawModel)
+  )
+    ? (/^auto\b/i.test(fallbackRawModel) ? fallbackRawModel.split("→")[0].trim() : "Auto")
+    : "";
+  const cacheStamp = `${stat.mtimeMs}:${stat.size}|${storeInfo?.stamp || ""}|${turnModelsList.length}:${turnModelsList[turnModelsList.length - 1]?.model || ""}|${fallbackRawModel}`;
   const cached = transcriptCache.get(chatId);
-  if (cached && cached.mtime === stat.mtimeMs && cached.size === stat.size) return cached.value;
+  if (cached && cached.stamp === cacheStamp) return cached.value;
+
+  const savedByPrompt = new Map();
+  for (const item of turnModelsList) {
+    const k = item.prompt || "";
+    if (!savedByPrompt.has(k)) savedByPrompt.set(k, []);
+    savedByPrompt.get(k).push(item.model);
+  }
+  const storeByPrompt = new Map();
+  if (storeInfo?.byPrompt) {
+    for (const [k, arr] of storeInfo.byPrompt.entries()) storeByPrompt.set(k, [...arr]);
+  }
+  const storeOrdered = storeInfo?.orderedModels ? [...storeInfo.orderedModels] : [];
+
   const messages = [];
   const tools = [];
   const steps = [];
@@ -1596,6 +1646,9 @@ function parseTranscript(chatId) {
   let total = 0;
   let turnTools = 0;
   let skippedTools = 0;
+  let userTurnIndex = -1;
+  let currentSavedTurnModel = "";
+  let currentStoreModel = "";
   const flushSkipped = () => {
     if (!skippedTools) return;
     entries.push({ type: "note", text: `本轮还有 ${skippedTools} 个步骤没有展开` });
@@ -1637,15 +1690,32 @@ function parseTranscript(chatId) {
         ? parts.filter((part) => part && typeof part.text === "string" && !part.thought).map((part) => part.text).join("")
         : textFromContent(content);
       const text = visibleText(rawText, role);
+      if (role === "user" && text) {
+        userTurnIndex += 1;
+        const pKey = promptLookupKey(text);
+        const sQueue = savedByPrompt.get(pKey);
+        currentSavedTurnModel = sQueue && sQueue.length ? sQueue.shift() : "";
+        const cQueue = storeByPrompt.get(pKey);
+        currentStoreModel = (cQueue && cQueue.length ? cQueue.shift() : "")
+          || storeOrdered[userTurnIndex]
+          || "";
+      }
       if (text) {
         total += 1;
         if (role === "user") {
           flushSkipped();
           turnTools = 0;
+          messages.push({ role: "user", text });
+          if (messages.length > HISTORY_LIMIT) messages.shift();
+          pushEntry({ type: "user", text });
+        } else {
+          const rowModel = String(row.model || row.message?.model || "").trim();
+          const rawCandidate = rowModel || currentSavedTurnModel || (currentStoreModel && fallbackAutoPrefix ? fallbackAutoPrefix : "");
+          const resolvedModel = formatResolvedModel(provider, rawCandidate, currentStoreModel);
+          messages.push({ role: "assistant", text, ...(resolvedModel ? { model: resolvedModel } : {}) });
+          if (messages.length > HISTORY_LIMIT) messages.shift();
+          pushEntry({ type: "assistant", text, ...(resolvedModel ? { model: resolvedModel } : {}) });
         }
-        messages.push({ role: role === "user" ? "user" : "assistant", text });
-        if (messages.length > HISTORY_LIMIT) messages.shift();
-        pushEntry({ type: role === "user" ? "user" : "assistant", text });
       }
       const rawToolItems = [
         ...(Array.isArray(content) ? content.filter((item) => item && (item.type === "tool_use" || item.type === "tool_call")) : []),
@@ -1706,8 +1776,19 @@ function parseTranscript(chatId) {
     }
   }
   flushSkipped();
+  const tailFallback = formatResolvedModel(provider, fallbackRawModel, storeInfo?.latestModel || "");
+  if (tailFallback) {
+    const lastUserEntryIdx = entries.findLastIndex((item) => item.type === "user");
+    for (let i = Math.max(0, lastUserEntryIdx); i < entries.length; i += 1) {
+      if (entries[i].type === "assistant" && !entries[i].model) entries[i].model = tailFallback;
+    }
+    const lastUserMsgIdx = messages.findLastIndex((item) => item.role === "user");
+    for (let i = Math.max(0, lastUserMsgIdx); i < messages.length; i += 1) {
+      if (messages[i].role === "assistant" && !messages[i].model) messages[i].model = tailFallback;
+    }
+  }
   const value = { found: true, messages, tools, status, steps, entries, omitted: Math.max(0, total - messages.length) };
-  transcriptCache.set(chatId, { mtime: stat.mtimeMs, size: stat.size, value });
+  transcriptCache.set(chatId, { stamp: cacheStamp, value });
   return value;
 }
 
@@ -1755,9 +1836,10 @@ function absorbLive(entries, live) {
     ));
     if (same >= 0) {
       if (text.length > entries[same].text.length) entries[same].text = text;
+      if (item.model && (!entries[same].model || item.model.includes("→"))) entries[same].model = item.model;
       continue;
     }
-    entries.push({ type, text });
+    entries.push({ type, text, ...(item.model ? { model: item.model } : {}) });
   }
 }
 
@@ -1801,8 +1883,15 @@ function windowEntries(entries, turns) {
 function snapshot(chatId, turns) {
   const session = sessionOf(chatId);
   const transcript = parseTranscript(chatId);
+  const provider = cleanProvider(session.provider);
+  if (provider === "cursor" && (!session.model || (/^auto\b/i.test(session.model) && !session.model.includes("→")))) {
+    const storeInfo = readCursorStoreModels(chatId, session.cwd);
+    if (storeInfo.latestModel) {
+      session.model = formatResolvedModel(provider, session.model || (session.modelId === "auto" ? "Auto" : ""), storeInfo.latestModel);
+    }
+  }
   const messages = [];
-  const pushMessage = (role, text) => {
+  const pushMessage = (role, text, model) => {
     const clean = normalizeText(text);
     if (!role || !clean) return;
     const similar = role === "user" ? sameText : sameReply;
@@ -1811,20 +1900,29 @@ function snapshot(chatId, turns) {
       if (message.role === role && similar(message.text, clean)) related.push(index);
     });
     if (related.length === 0) {
-      messages.push({ role, text: clean });
+      messages.push({ role, text: clean, ...(model ? { model } : {}) });
       return;
     }
     const keep = related[0];
     const longest = related.reduce((best, index) => (messages[index].text.length > messages[best].text.length ? index : best), keep);
     messages[keep].text = clean.length >= messages[longest].text.length ? clean : messages[longest].text;
+    if (model) messages[keep].model = model;
     for (let i = related.length - 1; i >= 1; i -= 1) messages.splice(related[i], 1);
   };
-  for (const message of transcript.messages) pushMessage(message.role, message.text);
-  const messageEntries = messages.map((message) => ({ type: message.role, text: message.text }));
+  for (const message of transcript.messages) pushMessage(message.role, message.text, message.model);
+  const messageEntries = messages.map((message) => ({
+    type: message.role,
+    text: message.text,
+    ...(message.model ? { model: message.model } : {}),
+  }));
   absorbLive(messageEntries, session.live);
   messages.splice(0, messages.length, ...messageEntries
     .filter((entry) => entry.type === "user" || entry.type === "assistant" || entry.type === "error")
-    .map((entry) => ({ role: entry.type, text: entry.text })));
+    .map((entry) => ({
+      role: entry.type,
+      text: entry.text,
+      ...(entry.model ? { model: entry.model } : {}),
+    })));
   const entries = (transcript.entries || []).map((entry) => ({ ...entry }));
   absorbLive(entries, session.live);
   const transcriptUsers = (transcript.entries || []).filter((entry) => entry.type === "user");
@@ -1849,17 +1947,22 @@ function snapshot(chatId, turns) {
   if (status === "idle" && transcript.status === "error") status = "failed";
   if (!busy && ordered.some((entry) => entry.type === "user" || entry.type === "assistant" || entry.type === "tool")) {
     const stopped = Boolean(session.cancelled);
+    const lastAssistant = [...ordered].reverse().find((entry) => entry.type === "assistant");
+    const endModel = lastAssistant?.model || session.model || "";
     ordered.push({
       type: "note",
       kind: stopped || status === "failed" ? "turn-fail" : "turn-end",
-      text: stopped ? "已终止" : status === "failed" ? failNote(session.failReason || session.note) : "本轮已结束",
+      text: stopped
+        ? "已终止"
+        : status === "failed"
+          ? failNote(session.failReason || session.note)
+          : (endModel ? `本轮已结束 · ${endModel}` : "本轮已结束"),
     });
   }
   const omitted = windowed.omitted;
   if (messages.length > HISTORY_LIMIT) messages.splice(0, messages.length - HISTORY_LIMIT);
   const tools = [...transcript.tools];
   if (session.tool && !tools.includes(session.tool)) tools.push(session.tool);
-  const provider = cleanProvider(session.provider);
   const missingNote = provider === "qwen-code"
     ? (session.note || "等待发送首条消息（Qwen Code）")
     : "终端进度尚未同步";
@@ -1966,16 +2069,215 @@ function cliScript() {
   return path.join(path.dirname(agentCmd()), "cursor-agent.ps1");
 }
 
-let sqliteMod;
+let sqliteMod = null;
+try {
+  sqliteMod = await import("node:sqlite");
+} catch {
+  sqliteMod = null;
+}
+
 async function loadDatabaseSync() {
-  if (sqliteMod === undefined) {
-    try {
-      sqliteMod = await import("node:sqlite");
-    } catch {
-      sqliteMod = null;
-    }
-  }
   return sqliteMod?.DatabaseSync || null;
+}
+
+function getDatabaseSync() {
+  return sqliteMod?.DatabaseSync || null;
+}
+
+const cursorStoreModelCache = new Map();
+
+function storeDbStamp(dbPath) {
+  if (!dbPath) return "";
+  let main = "";
+  let wal = "";
+  try {
+    const s = fs.statSync(dbPath);
+    main = `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return "";
+  }
+  try {
+    const w = fs.statSync(`${dbPath}-wal`);
+    wal = `${w.mtimeMs}:${w.size}`;
+  } catch { /* wal optional */ }
+  return `${main}|${wal}`;
+}
+
+function promptLookupKey(text) {
+  return normalizeText(String(text || "").replace(/\n…（已截断）$/, "")).slice(0, 200);
+}
+
+function extractPoweredByModel(txt) {
+  const match = String(txt || "").match(/You are an AI coding assistant,\s*powered by ([^\r\n"]+?)\.(?:\s|\\n|")/i);
+  const name = match ? match[1].trim() : "";
+  return name && !/^auto(?:\s+balance)?$/i.test(name) ? name : "";
+}
+
+const PROTO_GOAL_MARKER = Buffer.from("J\nCreateGoal", "utf8");
+
+function extractProtobufRoutedModel(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < PROTO_GOAL_MARKER.length + 3) return "";
+  const idx = buf.indexOf(PROTO_GOAL_MARKER);
+  if (idx < 3) return "";
+  const minPos = Math.max(0, idx - 82);
+  for (let pos = idx - 3; pos >= minPos; pos -= 1) {
+    if (buf[pos] !== 0x3a) continue;
+    const len = buf[pos + 1];
+    if (len < 2 || len > 78 || pos + 2 + len !== idx) continue;
+    let printable = true;
+    for (let k = pos + 2; k < idx; k += 1) {
+      if (buf[k] < 0x20 || buf[k] > 0x7e) {
+        printable = false;
+        break;
+      }
+    }
+    if (!printable) continue;
+    const name = buf.subarray(pos + 2, idx).toString("utf8").trim();
+    if (name && !/^auto(?:\s+balance)?$/i.test(name)) return name;
+  }
+  return "";
+}
+
+function stripAutoRoutedBanner(raw) {
+  const source = String(raw || "");
+  const match = source.match(/^\s*>\s*Auto routed to\s+([^\r\n]+?)(?:(?:\r?\n)+([\s\S]*)|$)/i);
+  if (!match) return { routedModel: "", text: source };
+  return {
+    routedModel: match[1].trim(),
+    text: typeof match[2] === "string" ? match[2] : "",
+  };
+}
+
+function readCursorStoreModels(chatId, cwd) {
+  const dbPath = findChatStoreDb(chatId, cwd);
+  const stamp = storeDbStamp(dbPath);
+  if (!dbPath || !stamp) {
+    return { stamp: "", byPrompt: new Map(), orderedModels: [], latestModel: "", activeModel: "", rootBlobId: "" };
+  }
+  const cached = cursorStoreModelCache.get(chatId);
+  if (cached && cached.stamp === stamp) return cached;
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) {
+    return { stamp: "", byPrompt: new Map(), orderedModels: [], latestModel: "", activeModel: "", rootBlobId: "" };
+  }
+  const byPrompt = new Map();
+  const turnEntries = [];
+  let latestModel = "";
+  let activeModel = "";
+  let rootBlobId = "";
+  let db;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 1500;");
+    try {
+      const metaRow = db.prepare("SELECT value FROM meta WHERE key = '0'").get();
+      if (typeof metaRow?.value === "string" && metaRow.value) {
+        const meta = JSON.parse(Buffer.from(metaRow.value, "hex").toString("utf8"));
+        if (typeof meta?.latestRootBlobId === "string" && meta.latestRootBlobId) {
+          rootBlobId = meta.latestRootBlobId;
+          const rootRow = db.prepare("SELECT data FROM blobs WHERE id = ?").get(rootBlobId);
+          if (rootRow?.data) {
+            const rootBuf = Buffer.from(rootRow.data);
+            const protoModel = extractProtobufRoutedModel(rootBuf);
+            if (protoModel) {
+              activeModel = protoModel;
+            } else if (rootBuf.length >= 34 && rootBuf[0] === 0x0a && rootBuf[1] === 0x20) {
+              const sysId = rootBuf.subarray(2, 34).toString("hex");
+              const sysRow = db.prepare("SELECT substr(CAST(data AS TEXT), 1, 220) AS s FROM blobs WHERE id = ?").get(sysId);
+              activeModel = extractPoweredByModel(sysRow?.s);
+            }
+          }
+        }
+      }
+    } catch { /* optional meta lookup */ }
+    const rows = db.prepare(`
+      SELECT rowid, data
+      FROM blobs
+      WHERE substr(data, 1, 56) = CAST('{"role":"system","content":"You are an AI coding assista' AS BLOB)
+         OR substr(data, 1, 47) = CAST('{"role":"user","content":[{"type":"text","text"' AS BLOB)
+         OR (length(data) < 2048 AND instr(data, CAST('J' || char(10) || 'CreateGoal' AS BLOB)) > 0)
+      ORDER BY rowid ASC
+    `).all();
+    let current = "";
+    for (const row of rows) {
+      if (!row?.data) continue;
+      const buf = Buffer.from(row.data);
+      if (buf[0] === 0x7b) {
+        const txt = buf.toString("utf8");
+        if (txt.startsWith('{"role":"system"')) {
+          const name = extractPoweredByModel(txt.slice(0, 220));
+          current = name || "";
+          if (name) latestModel = name;
+        } else if (txt.startsWith('{"role":"user"')) {
+          let key = "";
+          try {
+            const parsed = JSON.parse(txt);
+            const userVisible = visibleText(textFromContent(parsed?.content), "user");
+            key = promptLookupKey(userVisible);
+          } catch { /* skip malformed blob */ }
+          turnEntries.push({ key, model: current });
+        }
+      } else {
+        const routed = extractProtobufRoutedModel(buf);
+        if (routed) {
+          latestModel = routed;
+          if (turnEntries.length > 0 && !turnEntries[turnEntries.length - 1].model) {
+            turnEntries[turnEntries.length - 1].model = routed;
+          }
+        }
+      }
+    }
+    for (const item of turnEntries) {
+      if (item.key && item.model) {
+        if (!byPrompt.has(item.key)) byPrompt.set(item.key, []);
+        byPrompt.get(item.key).push(item.model);
+      }
+    }
+    if (activeModel) latestModel = activeModel;
+  } catch {
+    /* ignore locked or unreadable store.db */
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+  const orderedModels = turnEntries.map((item) => item.model || "");
+  const entry = { stamp, byPrompt, orderedModels, latestModel, activeModel, rootBlobId };
+  cursorStoreModelCache.set(chatId, entry);
+  return entry;
+}
+
+function formatResolvedModel(provider, rawModel, concreteModel) {
+  const p = cleanProvider(provider);
+  const raw = String(rawModel || "").trim();
+  const concrete = String(concreteModel || "").trim();
+  if (p === "qwen-code") {
+    if (/^auto$/i.test(raw)) {
+      if (concrete && !/^auto\b/i.test(concrete)) return `auto → ${concrete}`;
+      return "auto（百炼云端路由）";
+    }
+    return raw || concrete;
+  }
+  if (/^auto\b/i.test(raw)) {
+    if (concrete && !/^auto\b/i.test(concrete)) {
+      return raw.includes("→") ? raw : `${raw} → ${concrete}`;
+    }
+    return raw;
+  }
+  if (raw) return raw;
+  return concrete;
+}
+
+function recordTurnModel(session, promptText, modelName) {
+  const cleanModel = String(modelName || "").trim();
+  if (!session || !cleanModel) return;
+  if (!Array.isArray(session.turnModels)) session.turnModels = [];
+  const key = promptLookupKey(promptText);
+  const last = session.turnModels[session.turnModels.length - 1];
+  if (last && last.prompt === key && session.turnStartedAt) {
+    last.model = cleanModel;
+  } else {
+    session.turnModels.push({ prompt: key, model: cleanModel });
+    if (session.turnModels.length > 120) session.turnModels.splice(0, session.turnModels.length - 120);
+  }
 }
 
 function cursorChatsRoot() {
@@ -2257,6 +2559,7 @@ function sameReply(leftText, rightText) {
 
 function appendAssistant(session, piece, fresh, isDelta = false) {
   const chunk = String(piece || "");
+  const model = session.turnResolvedModel || session.model || "";
   if (isDelta) {
     if (!chunk) {
       const last = session.live[session.live.length - 1];
@@ -2265,10 +2568,11 @@ function appendAssistant(session, piece, fresh, isDelta = false) {
     const last = session.live[session.live.length - 1];
     if (!fresh && last?.role === "assistant") {
       last.text += chunk;
+      if (model) last.model = model;
       return last.text;
     }
     if (!chunk.trim()) return "";
-    session.live.push({ role: "assistant", text: chunk });
+    session.live.push({ role: "assistant", text: chunk, ...(model ? { model } : {}) });
     return chunk;
   }
   if (!chunk.trim()) {
@@ -2279,9 +2583,10 @@ function appendAssistant(session, piece, fresh, isDelta = false) {
   if (!fresh && last?.role === "assistant") {
     if (chunk.startsWith(last.text) || normalizeText(chunk) === normalizeText(last.text)) last.text = chunk.trim();
     else if (!last.text.startsWith(chunk)) last.text += chunk;
+    if (model) last.model = model;
     return last.text;
   }
-  session.live.push({ role: "assistant", text: chunk.trim() });
+  session.live.push({ role: "assistant", text: chunk.trim(), ...(model ? { model } : {}) });
   return chunk.trim();
 }
 
@@ -2406,6 +2711,41 @@ function openThinkingStep(session, emit, startMs, text) {
   emit({ type: "thinking", text: text || "" });
 }
 
+function refreshLiveTurnModel(session, candidateModel, emit, allowFallbackStore = false) {
+  const provider = cleanProvider(session.provider);
+  const candidate = String(candidateModel || "").trim();
+  if (candidate) {
+    if (!session.turnRawModel || /^auto\b/i.test(session.turnRawModel)) {
+      if (!/^auto\b/i.test(candidate)) session.turnConcreteModel = candidate;
+      else session.turnRawModel = candidate;
+    }
+    if (!session.turnRawModel) session.turnRawModel = candidate;
+  }
+  if (provider === "cursor" && (!session.turnRawModel || /^auto\b/i.test(session.turnRawModel)) && !session.turnConcreteModel) {
+    const storeInfo = readCursorStoreModels(session.chatId, session.cwd);
+    const rootAdvanced = Boolean(storeInfo.rootBlobId && storeInfo.rootBlobId !== session.prevRootBlobId);
+    if (rootAdvanced || allowFallbackStore) {
+      const found = storeInfo.activeModel || storeInfo.latestModel;
+      if (found) session.turnConcreteModel = found;
+    }
+  }
+  const rawBase = session.turnRawModel || (provider === "qwen-code"
+    ? (session.modelId || configuredQwen().defaultModel || DEFAULT_QWEN_MODEL)
+    : (session.modelId || ""));
+  const resolved = formatResolvedModel(provider, rawBase, session.turnConcreteModel);
+  if (!resolved) return session.turnResolvedModel || session.model || "";
+  const changed = resolved !== session.turnResolvedModel || resolved !== session.model;
+  session.turnResolvedModel = resolved;
+  session.model = resolved;
+  for (let i = session.live.length - 1; i >= 0; i -= 1) {
+    if (session.live[i].role === "user") break;
+    if (session.live[i].role === "assistant") session.live[i].model = resolved;
+  }
+  if (session.currentTurnPrompt) recordTurnModel(session, session.currentTurnPrompt, resolved);
+  if (changed && emit) emit({ type: "model", model: resolved });
+  return resolved;
+}
+
 function handleStreamLine(session, line, emit) {
   let event;
   try {
@@ -2421,26 +2761,31 @@ function handleStreamLine(session, line, emit) {
     }
   }
   if (event.type === "system" && (event.subtype === "init" || event.subtype === "session_start")) {
-    session.model = event.model || session.model;
-    if (session.model) emit({ type: "model", model: session.model });
+    refreshLiveTurnModel(session, event.model, emit, false);
     return;
   }
   if (event.type === "stream_event") {
     const inner = event.event || {};
+    if (inner.type === "message_start" && inner.message?.model) {
+      refreshLiveTurnModel(session, inner.message.model, emit, false);
+      return;
+    }
     if (inner.type === "content_block_delta" && inner.delta) {
       if (inner.delta.type === "thinking_delta") {
+        if (!session.turnConcreteModel) refreshLiveTurnModel(session, "", emit, false);
         openThinkingStep(session, emit, Date.now(), inner.delta.thinking || "");
         return;
       }
       if (inner.delta.type === "text_delta" && inner.delta.text) {
         closeOpenThinking(session, emit);
+        const activeModel = refreshLiveTurnModel(session, "", emit, false);
         const last = session.live[session.live.length - 1];
         const fresh = session.assistantBreak || last?.role !== "assistant";
         const text = appendAssistant(session, inner.delta.text, fresh, true);
         if (text) {
           session.assistantBreak = false;
           session.streamedAssistant = true;
-          emit({ type: "assistant", text, fresh });
+          emit({ type: "assistant", text, fresh, ...(activeModel ? { model: activeModel } : {}) });
         }
         return;
       }
@@ -2451,6 +2796,7 @@ function handleStreamLine(session, line, emit) {
     return;
   }
   if (event.type === "thinking") {
+    if (!session.turnConcreteModel) refreshLiveTurnModel(session, "", emit, false);
     if (event.subtype === "completed") {
       closeOpenThinking(session, emit, event.timestamp_ms || Date.now());
     } else {
@@ -2463,10 +2809,16 @@ function handleStreamLine(session, line, emit) {
     return;
   }
   if (event.type === "assistant") {
-    if (event.message?.model && !session.model) {
-      session.model = event.message.model;
-      emit({ type: "model", model: session.model });
-    }
+    const rawPiece = textFromContent(event.message?.content) || event.text || "";
+    const stripped = cleanProvider(session.provider) === "cursor"
+      ? stripAutoRoutedBanner(rawPiece)
+      : { routedModel: "", text: rawPiece };
+    const activeModel = refreshLiveTurnModel(
+      session,
+      stripped.routedModel || event.message?.model || event.model || "",
+      emit,
+      false,
+    );
     const contentList = Array.isArray(event.message?.content) ? event.message.content : [];
     for (const part of contentList) {
       if (part && part.type === "thinking" && part.thinking) {
@@ -2474,7 +2826,7 @@ function handleStreamLine(session, line, emit) {
         closeOpenThinking(session, emit);
       }
     }
-    const piece = textFromContent(event.message?.content) || event.text || "";
+    const piece = stripped.text;
     if (piece) {
       closeOpenThinking(session, emit);
       const last = session.live[session.live.length - 1];
@@ -2483,7 +2835,7 @@ function handleStreamLine(session, line, emit) {
       if (text) {
         session.assistantBreak = false;
         session.streamedAssistant = false;
-        emit({ type: "assistant", text, fresh });
+        emit({ type: "assistant", text, fresh, ...(activeModel ? { model: activeModel } : {}) });
       }
     }
     for (const part of contentList) {
@@ -2598,6 +2950,7 @@ function handleStreamLine(session, line, emit) {
   }
   if (event.type === "result") {
     closeOpenThinking(session, emit);
+    const finalModel = refreshLiveTurnModel(session, event.model || "", emit, true);
     addUsage(session.usage, event.usage);
     const resultStr = typeof event.result === "string" ? event.result.trim() : "";
     const apiErrorInResult = /^\[API Error:/i.test(resultStr);
@@ -2606,7 +2959,7 @@ function handleStreamLine(session, line, emit) {
       const last = session.live[session.live.length - 1];
       if (!last || last.role !== "assistant") {
         const text = appendAssistant(session, resultStr, true, false);
-        if (text) emit({ type: "assistant", text, fresh: true });
+        if (text) emit({ type: "assistant", text, fresh: true, ...(finalModel ? { model: finalModel } : {}) });
       }
     }
     session.status = failed ? "failed" : "idle";
@@ -2628,13 +2981,14 @@ function handleStreamLine(session, line, emit) {
       id: `result-${Date.now()}`,
       kind: "result",
       label: "本轮",
-      title: failed ? "失败" : "结束",
-      name: failed ? "本轮失败" : "本轮结束",
+      title: failed ? "失败" : (finalModel ? `结束 · ${finalModel}` : "结束"),
+      name: failed ? "本轮失败" : (finalModel ? `本轮结束 · ${finalModel}` : "本轮结束"),
       status: failed ? "error" : "done",
       durationMs: Number(event.duration_ms) || null,
       source: "live",
       raw: capRaw({
         subtype: event.subtype,
+        model: finalModel || undefined,
         duration_ms: event.duration_ms,
         duration_api_ms: event.duration_api_ms,
         is_error: event.is_error,
@@ -2752,8 +3106,15 @@ function startTurn(chatId, cwd, text, res, modelId, mode) {
   };
   let retriedMissingResume = false;
   const launch = async (prompt) => {
+    session.currentTurnPrompt = prompt;
+    session.turnRawModel = "";
+    session.turnConcreteModel = "";
+    session.turnResolvedModel = "";
     if (cleanProvider(session.provider) === "cursor") {
       await syncChatStoreMode(chatId, session.cwd, session.mode, true);
+      session.prevRootBlobId = readCursorStoreModels(chatId, session.cwd).rootBlobId || "";
+    } else {
+      session.prevRootBlobId = "";
     }
     if (finished) return;
     if (session.cancelled) {

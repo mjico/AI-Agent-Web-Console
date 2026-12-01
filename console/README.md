@@ -46,7 +46,7 @@ http://127.0.0.1:3080/?chat=<id>
 
 会话列表里每条都可以点 `R` 重命名、点 `-` 从网页列表移除（不删除 Cursor 里的对话）；还没改过名的，显示这条会话第一句问题。目录标题右侧的 `+` 可以直接在该目录新建一条会话。处理中的会话和对应目录组会以蓝色标出。
 
-输入框上方可以切换**服务**（`Cursor` / `Qwen Code`）、按会话选择**模型**与**模式**（默认 / Agent / Plan / Ask），点**代理**配置 Cursor 访问外网的 HTTP/HTTPS 代理（`Qwen Code` 固定直连、不走代理），点 **API Key** 先在线验证再替换对应服务的 Key（Qwen Code 默认接入阿里云百炼 Token Plan `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`、默认模型 `auto`，内置 `qwen4-max`、`qwen3.8-max`、`qwen3.7-plus`、`deepseek-v4-pro`、`glm-5.3` 等，未拿到 Key 前也可先保存接口配置；全程不显示明文），最右侧 `A- / 100% / A+` 可缩放对话字体。使用 Qwen Code 前需在本机安装 `npm install -g @qwen-code/qwen-code`（也可用 `QWEN_CODE_BIN` 指定命令路径）。对话往上滚到顶时可点「加载更多历史记录」往前翻到第一条；如果某一轮执行失败，页面会给出具体失败原因，并把刚才的问题放回输入框方便重试。
+输入框上方可以切换**服务**（`Cursor` / `Qwen Code`）、按会话选择**模型**与**模式**（默认 / Agent / Plan / Ask），每条模型回复气泡与回合小结都会标注实际执行的具体模型（包括选「默认」或 Cursor「Auto」时路由到的具体模型）；点**代理**配置 Cursor 访问外网的 HTTP/HTTPS 代理（`Qwen Code` 固定直连、不走代理），点 **API Key** 先在线验证再替换对应服务的 Key（Qwen Code 默认接入阿里云百炼 Token Plan `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`、默认模型 `qwen3.8-max`，内置 `qwen3.8-max`、`qwen4-max`、`qwen3.7-plus`、`deepseek-v4-pro`、`glm-5.3` 等，未拿到 Key 前也可先保存接口配置；全程不显示明文），最右侧 `A- / 100% / A+` 可缩放对话字体。使用 Qwen Code 前需在本机安装 `npm install -g @qwen-code/qwen-code`（也可用 `QWEN_CODE_BIN` 指定命令路径）。对话往上滚到顶时可点「加载更多历史记录」往前翻到第一条；如果某一轮执行失败，页面会给出具体失败原因，并把刚才的问题放回输入框方便重试。
 
 ## Linux
 

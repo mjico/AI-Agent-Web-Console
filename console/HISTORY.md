@@ -1,5 +1,12 @@
 # WebAI 开发历史
 
+## 2026-12-01
+
+- **对话气泡与回合小结显示具体处理模型**：
+  - 每条模型回复气泡头部在 `Cursor` / `Qwen Code` 旁展示具体模型徽章（`.model-tag`），回合结束提示与监控结果步同步标注本轮实际使用的模型，模型下拉框「默认」项直接标明对应默认模型。
+  - **Cursor 选「默认」或「Auto」均精确到具体模型**：「默认」直接取 `system.init` 返回的实际模型；「Auto / Auto Balance」及历史轮次从流式 `> Auto routed to ...` 横幅（展示时自动剥离）以及 `~/.cursor/chats/.../store.db` 的 `meta.latestRootBlobId`、`blobs` 系统提示（`powered by ...`）与 protobuf 路由字段实时解析真实调度模型，显示为 `Auto → Grok 4.7`、`Auto Balance → Cursor Grok 4.5` 等，并持久化每轮 `turnModels`。
+  - **Qwen Code 每轮模型归属**：默认模型设为具体模型 `qwen3.8-max`（过滤生图/音视频非对话模型），从流式事件与 `.jsonl` 逐条读取 `message.model`；若主动选百炼 `auto`（百炼云端网关对客户端屏蔽后端路由 ID，仅返回 `"auto"`），明确标注为 `auto（百炼云端路由）`。
+
 ## 2026-11-30
 
 - 新增 **Qwen Code**（`@qwen-code/qwen-code`）多供应商接入，同一控制台可并行管理 Cursor 与 Qwen Code 会话：

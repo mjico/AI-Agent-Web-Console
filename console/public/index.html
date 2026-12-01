@@ -206,7 +206,17 @@
     .bubble .md p code, .bubble .md li code, .bubble .md td code { background: var(--bg); padding: 0 4px; border-radius: 4px; }
     .bubble .md .lang { display: block; margin-bottom: 4px; color: var(--muted); font-size: 12px; }
     .bubble .mermaid { overflow: auto; margin: 0 0 8px; padding: 8px; border-radius: 8px; background: #fff; }
-    .who { display: block; margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+    .who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 5px; color: var(--muted); font-size: 12px; }
+    .who .model-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: #e7f4f3;
+      border: 1px solid #b7d8d5;
+      color: var(--accent);
+      font: 600 11px/1.45 Consolas, "Cascadia Mono", monospace;
+    }
     .note.turn-end, .note.turn-fail {
       max-width: 760px;
       margin: 4px 0 16px;
@@ -1111,26 +1121,61 @@
       return provider === "qwen-code" ? "Qwen Code" : "Cursor";
     }
 
-    function absorbAssistant(text, fresh) {
+    function setBubbleHeader(nameEl, who, model) {
+      nameEl.replaceChildren();
+      const whoSpan = document.createElement("span");
+      whoSpan.textContent = who;
+      nameEl.append(whoSpan);
+      const cleanModel = typeof model === "string" ? model.trim() : "";
+      if (cleanModel) {
+        const tag = document.createElement("span");
+        tag.className = "model-tag";
+        tag.textContent = cleanModel;
+        tag.title = "处理本条回复的模型：" + cleanModel;
+        nameEl.append(tag);
+      }
+    }
+
+    function updateActiveTurnBubblesModel(model) {
+      const cleanModel = typeof model === "string" ? model.trim() : "";
+      if (!cleanModel) return;
+      const speaker = providerName(state.chatProvider);
+      for (let node = thread.lastElementChild; node; node = node.previousElementSibling) {
+        if (node.classList?.contains("turn-anchor") || node.classList?.contains("user")) break;
+        if (node.classList?.contains("bubble") && !node.classList.contains("fail")) {
+          const head = node.querySelector(".who");
+          if (head) setBubbleHeader(head, speaker, cleanModel);
+        }
+      }
+    }
+
+    function absorbAssistant(text, fresh, model) {
       const bubble = lastAnswerBubble();
       const target = bubble ? bubble.querySelector(".reply") : null;
       const raw = target ? target.dataset.raw || "" : "";
       const speaker = providerName(state.chatProvider);
+      const effectiveModel = model || state.liveModel || "";
       if (!target || fresh) {
-        addBubble(speaker, text, "answer");
-      } else if (text.startsWith(raw)) {
-        target.dataset.raw = text;
-        paintMessage(target);
-        bubble.classList.add("answer");
-      } else if (!raw.startsWith(text)) {
-        target.dataset.raw = raw + text;
-        paintMessage(target);
-        bubble.classList.add("answer");
+        addBubble(speaker, text, "answer", effectiveModel);
+      } else {
+        if (effectiveModel) {
+          const head = bubble.querySelector(".who");
+          if (head) setBubbleHeader(head, speaker, effectiveModel);
+        }
+        if (text.startsWith(raw)) {
+          target.dataset.raw = text;
+          paintMessage(target);
+          bubble.classList.add("answer");
+        } else if (!raw.startsWith(text)) {
+          target.dataset.raw = raw + text;
+          paintMessage(target);
+          bubble.classList.add("answer");
+        }
       }
       followThreadBottom();
     }
 
-    function addBubble(who, text, kind) {
+    function addBubble(who, text, kind, model) {
       if (who === "你" || kind === "user") {
         addTurnMarker(text);
         setPrompt(text);
@@ -1140,7 +1185,7 @@
       bubble.className = "bubble" + (kind ? " " + kind : "");
       const name = document.createElement("span");
       name.className = "who";
-      name.textContent = who;
+      setBubbleHeader(name, who, reply ? model : "");
       const body = document.createElement(reply ? "div" : "span");
       if (reply) {
         body.dataset.raw = text;
@@ -1169,14 +1214,17 @@
       if (!monitor.hidden) renderSteps();
       syncLine.textContent = data.terminalSync === "missing" ? "终端进度尚未同步" : (data.note || "");
       renderUsage(data.usage);
-      const entries = data.entries && data.entries.length ? data.entries : (data.messages || []).map((message) => ({ type: message.role, text: message.text }));
+      const entries = data.entries && data.entries.length
+        ? data.entries
+        : (data.messages || []).map((message) => ({ type: message.role, text: message.text, model: message.model || "" }));
       state.hasHistory = entries.some((entry) => entry.type === "user" || entry.type === "assistant" || entry.type === "tool");
       const viewKey = [
         state.chatProvider,
         data.status,
+        data.model || "",
         data.tool || "",
         data.omitted || 0,
-        ...entries.map((entry) => [entry.type, entry.id || "", entry.title || "", entry.text || "", entry.detail || "", entry.promptHead || "", entry.scroll || ""].join("\n")),
+        ...entries.map((entry) => [entry.type, entry.id || "", entry.model || "", entry.title || "", entry.text || "", entry.detail || "", entry.promptHead || "", entry.scroll || ""].join("\n")),
       ].join("\u0001");
       applyModeSelect(data.mode || "");
       restoreFailedPrompt(data);
@@ -1216,6 +1264,7 @@
             failed ? "失败" : isUser ? "你" : speaker,
             entry.text || "",
             failed ? "fail" : isUser ? "user" : isAnswer ? "answer" : "",
+            !failed && !isUser ? (entry.model || "") : "",
           );
         }
       }
@@ -1804,9 +1853,10 @@
     function fillModelSelect(models) {
       const select = document.querySelector("#model");
       const current = state.modelId || "";
+      const defaultItem = (models || []).find((m) => m && m.isDefault);
       const fallback = document.createElement("option");
       fallback.value = "";
-      fallback.textContent = "默认";
+      fallback.textContent = defaultItem ? "默认（" + (defaultItem.name || defaultItem.id) + "）" : "默认";
       select.replaceChildren(fallback);
       for (const model of models || []) {
         if (!model || !model.id) continue;
@@ -2714,6 +2764,7 @@
       const sentChat = state.chatId;
       rememberInput(text);
       state.running = true;
+      state.liveModel = "";
       state.pendingQuestion = text;
       setStatus("处理中", "run");
       addBubble("你", text, "user");
@@ -2752,7 +2803,11 @@
         let buffer = "";
         const applyEvent = (item) => {
           if (!item || state.chatId !== sentChat) return;
-          if (item.type === "model" && item.model) meta.textContent = "[" + providerName(state.chatProvider) + "] " + state.cwd + " · " + sessionLabel(state) + " · " + item.model;
+          if (item.type === "model" && item.model) {
+            state.liveModel = item.model;
+            meta.textContent = "[" + providerName(state.chatProvider) + "] " + state.cwd + " · " + sessionLabel(state) + " · " + item.model;
+            updateActiveTurnBubblesModel(item.model);
+          }
           if (item.type === "thinking") toolLine.textContent = "思考中";
           if (item.type === "tool") toolLine.textContent = item.done ? "当前没有工具调用" : "正在调用：" + item.name;
           if (item.type === "step") {
@@ -2760,6 +2815,7 @@
             upsertActivity(item.step);
           }
           if (item.type === "steer" && item.text) {
+            state.liveModel = "";
             addBubble("你", item.text, "user");
             followThreadBottom();
           }
@@ -2771,7 +2827,13 @@
               if (state.chatId === sentChat) renderQueue();
             }
           }
-          if (item.type === "assistant" && item.text) absorbAssistant(item.text, item.fresh);
+          if (item.type === "assistant" && item.text) {
+            if (item.model) {
+              state.liveModel = item.model;
+              meta.textContent = "[" + providerName(state.chatProvider) + "] " + state.cwd + " · " + sessionLabel(state) + " · " + item.model;
+            }
+            absorbAssistant(item.text, item.fresh, item.model || state.liveModel || "");
+          }
           if (item.type === "choice") showChoice(item.choice);
           if (item.type === "usage") renderUsage(item.usage);
           if (item.type === "done") {
@@ -2787,7 +2849,9 @@
             } else setStatus("空闲", "ok");
             const note = document.createElement("p");
             note.className = "note " + (failed || stopped ? "turn-fail" : "turn-end");
-            note.textContent = failed || stopped ? failNote(stopped, item.message) : "本轮已结束";
+            note.textContent = failed || stopped
+              ? failNote(stopped, item.message)
+              : (state.liveModel ? "本轮已结束 · " + state.liveModel : "本轮已结束");
             thread.append(note);
             followThreadBottom();
           } else if (item.type === "error") {
